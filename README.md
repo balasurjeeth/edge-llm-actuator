@@ -6,10 +6,12 @@ Deterministic middleware for turning local LLM proposals into bounded hardware c
 
 ## Current behavior
 
-- Accepts exactly three command shapes: `servo_set` (`angle_deg` 0–180), `motor_set` (`speed_pct` -100–100), and `stop`.
-- Rejects malformed JSON, unknown fields, wrong types, and out-of-range values.
+- Accepts only `servo_set`, `motor_set`, `pwm_set`, and `stop` actions. Unknown actions, fields, malformed JSON, and wrong types are rejected.
+- Clamps servo angles to 15°–165°, motor speed to -100%–100%, and PWM duty cycle to 0%–100%. These generic software bounds must be reviewed against the connected hardware before use.
+- Exposes `command_json_schema()` for Ollama's structured-output `format` option; every generated response is still parsed strictly with Pydantic and passed through `SafetyValidator`.
 - Starts in `safe`; commands are accepted only after an explicit `arm()`, which sends a stop first.
-- Invalid commands, actuator errors, and watchdog expiry fault the controller and request a stop. A fault requires an explicit future reset implementation; there is no automatic re-arm.
+- `Controller.handle_input()` checks E-STOP phrases (`E-STOP`, `ESTOP`, `EMERGENCY STOP`) and designated `ESC`/`F12` hotkeys before invoking the LLM proposal callback. An emergency stop works even before arming.
+- Invalid commands, proposal/actuator errors, emergency stop, and watchdog expiry fault the controller and request a stop. A fault requires an explicit future reset implementation; there is no automatic re-arm.
 - Includes a hardware-free test suite and an actuator protocol for future transports.
 
 ## Development
@@ -27,11 +29,21 @@ python -m pytest
 Example validation:
 
 ```python
-from edge_actuator import parse_command
+import ollama
+from edge_actuator import command_json_schema
 
-command = parse_command('{"kind":"servo_set","angle_deg":90}')
+def propose_command(text: str) -> str:
+    response = ollama.chat(
+        model="your-model",
+        messages=[{"role": "user", "content": text}],
+        format=command_json_schema(),
+    )
+    return response.message.content
+
+# With an initialized, armed controller, E-STOP input bypasses propose_command.
+controller.handle_input(user_text, propose_command)
 ```
 
 ## Planned integration
 
-The initial middleware boundary is intentionally independent of hardware. Ollama prompting, serial/WebSocket transports, a hardware watchdog, and ESP32/Arduino firmware should be added behind this validation and safety boundary, with hardware-free tests and a disconnected bench setup used before connecting actuators.
+The middleware boundary is intentionally independent of hardware. Serial/WebSocket transports, a hardware watchdog, and ESP32/Arduino firmware should be added behind this validation and safety boundary, with hardware-free tests and a disconnected bench setup used before connecting actuators. Software E-STOP handling is not a substitute for an independent physical emergency stop.
