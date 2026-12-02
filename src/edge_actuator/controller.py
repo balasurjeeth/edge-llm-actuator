@@ -3,11 +3,11 @@
 import logging
 import time
 from enum import Enum
-from typing import Protocol
+from typing import Callable, Protocol
 
 from pydantic import ValidationError
 
-from .models import Command, Stop, parse_command
+from .models import Command, Stop, is_emergency_stop, parse_command
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,30 @@ class Controller:
             self._trip("actuator transport failed")
             raise
         return command
+
+    def handle_input(
+        self,
+        text: str,
+        propose_command: Callable[[str], str],
+        *,
+        hotkey: str | None = None,
+    ) -> Command:
+        """Stop immediately on E-STOP input; otherwise validate an LLM proposal."""
+        if is_emergency_stop(text, hotkey):
+            self.emergency_stop()
+            return Stop(kind="stop")
+        if self._state is not ControllerState.ARMED:
+            raise RuntimeError(f"controller is {self._state.value}, not armed")
+        try:
+            payload = propose_command(text)
+        except Exception:
+            self._trip("command proposal failed")
+            raise
+        return self.handle_json(payload)
+
+    def emergency_stop(self) -> None:
+        """Fault and stop without consulting the LLM or requiring an armed state."""
+        self._trip("emergency stop requested")
 
     def check_watchdog(self, now: float | None = None) -> bool:
         """Trip when armed without a valid command for the configured interval."""
