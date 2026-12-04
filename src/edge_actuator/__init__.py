@@ -12,6 +12,7 @@ from .models import (
     is_emergency_stop,
     parse_command,
 )
+from .runtime import ActuatorRuntime
 from .transport import (
     ACK,
     NACK,
@@ -45,6 +46,7 @@ __all__ = [
     "AckTimeoutError",
     "ACK",
     "NACK",
+    "ActuatorRuntime",
     "command_json_schema",
     "crc8",
     "decode_frame",

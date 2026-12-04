@@ -48,12 +48,36 @@ class Controller:
     def handle_json(self, payload: str) -> Command:
         if self._state is not ControllerState.ARMED:
             raise RuntimeError(f"controller is {self._state.value}, not armed")
+        parse_started = time.perf_counter()
         try:
             command = parse_command(payload)
         except ValidationError:
+            logger.warning(
+                "command_validation_failed",
+                extra={
+                    "event": "command_validation_failed",
+                    "timestamp": time.time(),
+                    "parse_ms": (time.perf_counter() - parse_started) * 1000,
+                },
+            )
             self._trip("rejected malformed or out-of-range command")
             raise
 
+        logger.info(
+            "command_validated",
+            extra={
+                "event": "command_validated",
+                "timestamp": time.time(),
+                "command": command.model_dump(mode="json"),
+                "parse_ms": (time.perf_counter() - parse_started) * 1000,
+            },
+        )
+        return self.handle_command(command)
+
+    def handle_command(self, command: Command) -> Command:
+        """Apply an already validated command on the hardware I/O thread."""
+        if self._state is not ControllerState.ARMED:
+            raise RuntimeError(f"controller is {self._state.value}, not armed")
         try:
             if isinstance(command, Stop):
                 self._actuator.stop()
@@ -73,16 +97,43 @@ class Controller:
         hotkey: str | None = None,
     ) -> Command:
         """Stop immediately on E-STOP input; otherwise validate an LLM proposal."""
+        logger.info(
+            "prompt_received",
+            extra={
+                "event": "prompt_received",
+                "timestamp": time.time(),
+                "prompt": text,
+            },
+        )
         if is_emergency_stop(text, hotkey):
             self.emergency_stop()
             return Stop(kind="stop")
         if self._state is not ControllerState.ARMED:
             raise RuntimeError(f"controller is {self._state.value}, not armed")
+        inference_started = time.perf_counter()
         try:
             payload = propose_command(text)
         except Exception:
+            logger.exception(
+                "inference_failed",
+                extra={
+                    "event": "inference_failed",
+                    "timestamp": time.time(),
+                    "prompt": text,
+                    "inference_ms": (time.perf_counter() - inference_started) * 1000,
+                },
+            )
             self._trip("command proposal failed")
             raise
+        logger.info(
+            "inference_completed",
+            extra={
+                "event": "inference_completed",
+                "timestamp": time.time(),
+                "prompt": text,
+                "inference_ms": (time.perf_counter() - inference_started) * 1000,
+            },
+        )
         return self.handle_json(payload)
 
     def emergency_stop(self) -> None:
