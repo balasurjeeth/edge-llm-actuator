@@ -232,12 +232,42 @@ class ReliableActuator:
             packet = encode_frame(command_id, sequence, payload)
 
             for attempt in range(self._max_retries + 1):
+                attempt_started = self._monotonic()
                 try:
                     stream = self._get_connection()
                     self._write_all(stream, packet)
                     self._wait_for_ack(stream, sequence)
+                    logger.info(
+                        "actuator_ack",
+                        extra={
+                            "event": "actuator_ack",
+                            "timestamp": time.time(),
+                            "command_id": command_id,
+                            "sequence": sequence,
+                            "attempt": attempt + 1,
+                            "round_trip_ms": (
+                                self._monotonic() - attempt_started
+                            )
+                            * 1000,
+                        },
+                    )
                     return
-                except CommandRejectedError:
+                except CommandRejectedError as error:
+                    logger.warning(
+                        "actuator_nack",
+                        extra={
+                            "event": "actuator_nack",
+                            "timestamp": time.time(),
+                            "command_id": command_id,
+                            "sequence": sequence,
+                            "error_code": error.error_code,
+                            "attempt": attempt + 1,
+                            "round_trip_ms": (
+                                self._monotonic() - attempt_started
+                            )
+                            * 1000,
+                        },
+                    )
                     raise
                 except (OSError, TimeoutError) as error:
                     if isinstance(error, OSError):

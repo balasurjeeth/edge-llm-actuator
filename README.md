@@ -11,6 +11,8 @@ Deterministic middleware for turning local LLM proposals into bounded hardware c
 - Exposes `command_json_schema()` for Ollama's structured-output `format` option; every generated response is still parsed strictly with Pydantic and passed through `SafetyValidator`.
 - `ReliableActuator` sends binary frames with CRC-8/SMBUS checksums, waits for sequence-matched ACK/NACK responses, retries a bounded number of times, and reconnects on serial/socket I/O failures using capped exponential backoff.
 - `ReliableActuator.start_heartbeat()` sends acknowledged heartbeats independently of LLM requests. The Arduino reference firmware detaches its servo after 2.5 seconds without a valid heartbeat.
+- `ActuatorRuntime` uses bounded prompt and command queues, a dedicated inference worker, and a separate hardware I/O loop. Slow model inference does not stall actuator acknowledgements or the independent heartbeat thread.
+- Structured log records include Unix timestamps, prompt text, inference duration, validated command and parse duration, and per-command ACK round-trip latency. Configure log access and retention carefully because prompt records can contain sensitive user input.
 - The reference Arduino firmware uses a `millis()`-driven servo ramp and continues servicing the serial input between motion updates; `stop` immediately detaches the servo.
 - Starts in `safe`; commands are accepted only after an explicit `arm()`, which sends a stop first.
 - `Controller.handle_input()` checks E-STOP phrases (`E-STOP`, `ESTOP`, `EMERGENCY STOP`) and designated `ESC`/`F12` hotkeys before invoking the LLM proposal callback. An emergency stop works even before arming.
@@ -55,7 +57,7 @@ Example validation:
 
 ```python
 import ollama
-from edge_actuator import command_json_schema
+from edge_actuator import ActuatorRuntime, Controller, ReliableActuator, command_json_schema
 
 def propose_command(text: str) -> str:
     response = ollama.chat(
@@ -65,8 +67,18 @@ def propose_command(text: str) -> str:
     )
     return response.message.content
 
-# With an initialized, armed controller, E-STOP input bypasses propose_command.
-controller.handle_input(user_text, propose_command)
+# Configure the serial adapter with a read timeout within the ACK timeout.
+actuator = ReliableActuator(connection_factory)
+controller = Controller(actuator)
+controller.arm()
+with ActuatorRuntime(
+    controller,
+    propose_command,
+    queue_size=8,
+    heartbeat_sender=actuator,
+) as runtime:
+    # Submit without waiting for inference; the Future completes after ACK.
+    command_future = runtime.submit_prompt(user_text)
 ```
 
 ## Planned integration
