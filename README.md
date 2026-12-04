@@ -2,17 +2,42 @@
 
 Deterministic middleware for turning local LLM proposals into bounded hardware commands. The LLM is an untrusted proposer: strict Pydantic validation and a fail-closed controller sit between its output and any actuator.
 
-> **Safety:** This repository is an early development scaffold, not a safety-rated controller. The current implementation has no physical hardware driver. Keep actuators disconnected while developing, and use independent physical stops, guards, current limits, and interlocks. Software checks alone cannot make hazardous machinery safe.
+> **Safety:** This repository is an early development scaffold, not a safety-rated controller. The included Arduino sketch is a reference implementation, not a validated production firmware. Keep actuators disconnected while developing, and use independent physical stops, guards, current limits, and interlocks. Software checks alone cannot make hazardous machinery safe.
 
 ## Current behavior
 
 - Accepts only `servo_set`, `motor_set`, `pwm_set`, and `stop` actions. Unknown actions, fields, malformed JSON, and wrong types are rejected.
 - Clamps servo angles to 15°–165°, motor speed to -100%–100%, and PWM duty cycle to 0%–100%. These generic software bounds must be reviewed against the connected hardware before use.
 - Exposes `command_json_schema()` for Ollama's structured-output `format` option; every generated response is still parsed strictly with Pydantic and passed through `SafetyValidator`.
+- `ReliableActuator` sends binary frames with CRC-8/SMBUS checksums, waits for sequence-matched ACK/NACK responses, retries a bounded number of times, and reconnects on serial/socket I/O failures using capped exponential backoff.
+- `ReliableActuator.start_heartbeat()` sends acknowledged heartbeats independently of LLM requests. The Arduino reference firmware detaches its servo after 2.5 seconds without a valid heartbeat.
+- The reference Arduino firmware uses a `millis()`-driven servo ramp and continues servicing the serial input between motion updates; `stop` immediately detaches the servo.
 - Starts in `safe`; commands are accepted only after an explicit `arm()`, which sends a stop first.
 - `Controller.handle_input()` checks E-STOP phrases (`E-STOP`, `ESTOP`, `EMERGENCY STOP`) and designated `ESC`/`F12` hotkeys before invoking the LLM proposal callback. An emergency stop works even before arming.
 - Invalid commands, proposal/actuator errors, emergency stop, and watchdog expiry fault the controller and request a stop. A fault requires an explicit future reset implementation; there is no automatic re-arm.
 - Includes a hardware-free test suite and an actuator protocol for future transports.
+
+## Host transport protocol
+
+`ReliableActuator` accepts a connection factory that returns a serial-like byte stream. Configure serial reads with a timeout no longer than the ACK timeout. For TCP, wrap the connected socket in `SocketByteStream`.
+
+Each packet is `START (0xA5), command_id, sequence (uint16 big-endian), payload_length (uint8), payload, CRC8, END (0x5A)`. CRC-8/SMBUS (polynomial `0x07`, initial value `0`) covers `command_id` through the payload. Command IDs and payloads are: `0x01` servo angle (one unsigned byte), `0x02` motor speed (one signed two's-complement byte), `0x03` PWM percentage (one unsigned byte), and `0x04` stop (empty). Firmware replies using the same frame layout: `0x06` ACK with an empty payload, or `0x15` NACK with one error-code byte.
+
+Command ID `0x05` is a heartbeat with an empty payload. The host can keep it running independently of command generation:
+
+```python
+actuator.start_heartbeat(interval_seconds=0.5)
+try:
+    controller = Controller(actuator)
+    controller.arm()
+    # Continue handling user input and LLM proposals.
+finally:
+    actuator.close()
+```
+
+Retries reuse the same sequence number. Firmware should deduplicate already-applied sequence numbers and return the prior ACK, since the first ACK may have been lost. Commands are absolute set operations, making retransmission idempotent. Validate CRC, frame boundaries, length, command ID, and payload bounds in firmware before applying any output. The reference sketch at `firmware/arduino_safe_actuator/arduino_safe_actuator.ino` implements the servo, stop, and heartbeat commands; it deliberately NACKs motor/PWM commands until those outputs are implemented for the actual hardware.
+
+The sketch detaches its servo on `stop` and after 2.5 seconds without a heartbeat. It ramps between servo targets over 600 ms with `millis()` and checks up to 32 serial bytes on each loop pass so motion updates and stop packets are serviced without `delay()`. A heartbeat must be fresh before servo movement is accepted. `stop` is the firmware's immediate stop frame; host-side E-STOP input must map to this command. A detached servo is not necessarily a mechanically safe pose, so choose and validate the failsafe behavior for the real mechanism. This protocol requires matching firmware support and does not guarantee a physical stop.
 
 ## Development
 
@@ -46,4 +71,4 @@ controller.handle_input(user_text, propose_command)
 
 ## Planned integration
 
-The middleware boundary is intentionally independent of hardware. Serial/WebSocket transports, a hardware watchdog, and ESP32/Arduino firmware should be added behind this validation and safety boundary, with hardware-free tests and a disconnected bench setup used before connecting actuators. Software E-STOP handling is not a substitute for an independent physical emergency stop.
+The middleware boundary remains independent of hardware drivers. Adapt the reference sketch and connection factory to the actual board, transport, actuators, and validated failsafe requirements; use hardware-free tests and a disconnected bench setup before connecting actuators. Software E-STOP handling is not a substitute for an independent physical emergency stop.
