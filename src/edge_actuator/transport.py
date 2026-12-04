@@ -1,0 +1,311 @@
+"""Framed, acknowledged host-to-actuator transport."""
+
+import logging
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+from .models import Command, MotorSet, PwmSet, ServoSet, Stop
+
+logger = logging.getLogger(__name__)
+
+FRAME_START = 0xA5
+FRAME_END = 0x5A
+ACK = 0x06
+NACK = 0x15
+SERVO_SET = 0x01
+MOTOR_SET = 0x02
+PWM_SET = 0x03
+STOP = 0x04
+HEARTBEAT = 0x05
+MAX_PAYLOAD_LENGTH = 255
+
+
+class ByteStream(Protocol):
+    """Serial-like byte stream. Configure reads to time out within the ACK deadline."""
+
+    def read(self, size: int) -> bytes: ...
+
+    def write(self, data: bytes) -> int: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class Frame:
+    command_id: int
+    sequence: int
+    payload: bytes
+
+
+class FrameError(ValueError):
+    """Raised when a packet has invalid framing, length, or checksum."""
+
+
+class AckTimeoutError(TimeoutError):
+    """No matching ACK arrived before the bounded retries were exhausted."""
+
+
+class CommandRejectedError(RuntimeError):
+    """The device returned a NACK and its error code."""
+
+    def __init__(self, sequence: int, error_code: int) -> None:
+        self.sequence = sequence
+        self.error_code = error_code
+        super().__init__(
+            f"device rejected command sequence {sequence} with error code {error_code}"
+        )
+
+
+def crc8(data: bytes) -> int:
+    """Compute CRC-8/SMBUS (polynomial 0x07, initial value 0)."""
+    checksum = 0
+    for value in data:
+        checksum ^= value
+        for _ in range(8):
+            checksum = (
+                ((checksum << 1) ^ 0x07) & 0xFF
+                if checksum & 0x80
+                else (checksum << 1) & 0xFF
+            )
+    return checksum
+
+
+def encode_frame(command_id: int, sequence: int, payload: bytes = b"") -> bytes:
+    """Encode a frame: START, command ID, sequence, length, payload, CRC8, END."""
+    if not 0 <= command_id <= 0xFF:
+        raise ValueError("command_id must fit in one byte")
+    if not 0 <= sequence <= 0xFFFF:
+        raise ValueError("sequence must fit in two bytes")
+    if len(payload) > MAX_PAYLOAD_LENGTH:
+        raise ValueError("payload exceeds the one-byte frame length")
+    body = bytes((command_id,)) + sequence.to_bytes(2, "big")
+    body += bytes((len(payload),)) + payload
+    return bytes((FRAME_START,)) + body + bytes((crc8(body), FRAME_END))
+
+
+def decode_frame(packet: bytes) -> Frame:
+    """Validate a complete frame and return its command ID, sequence, and payload."""
+    if len(packet) < 7 or packet[0] != FRAME_START or packet[-1] != FRAME_END:
+        raise FrameError("invalid frame boundaries or minimum length")
+    payload_length = packet[4]
+    if len(packet) != payload_length + 7:
+        raise FrameError("frame length does not match payload length")
+    body = packet[1:-2]
+    if crc8(body) != packet[-2]:
+        raise FrameError("frame CRC mismatch")
+    return Frame(
+        command_id=packet[1],
+        sequence=int.from_bytes(packet[2:4], "big"),
+        payload=packet[5:-2],
+    )
+
+
+def _encode_command(command: Command) -> tuple[int, bytes]:
+    if isinstance(command, ServoSet):
+        return SERVO_SET, bytes((command.angle_deg,))
+    if isinstance(command, MotorSet):
+        return MOTOR_SET, command.speed_pct.to_bytes(1, "big", signed=True)
+    if isinstance(command, PwmSet):
+        return PWM_SET, bytes((command.pwm_pct,))
+    if isinstance(command, Stop):
+        return STOP, b""
+    raise TypeError(f"unsupported command type: {type(command).__name__}")
+
+
+class SocketByteStream:
+    """Adapt a connected socket to the byte-stream interface."""
+
+    def __init__(self, connection: socket.socket, timeout_seconds: float) -> None:
+        self._connection = connection
+        self._connection.settimeout(timeout_seconds)
+
+    def read(self, size: int) -> bytes:
+        return self._connection.recv(size)
+
+    def write(self, data: bytes) -> int:
+        self._connection.sendall(data)
+        return len(data)
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+class ReliableActuator:
+    """Send bounded command frames and reconnect after stream failures.
+
+    Retries reuse the same sequence so firmware can acknowledge duplicates
+    without applying a command twice.
+    """
+
+    def __init__(
+        self,
+        connection_factory: Callable[[], ByteStream],
+        *,
+        ack_timeout_seconds: float = 0.25,
+        max_retries: int = 3,
+        reconnect_initial_backoff: float = 0.05,
+        reconnect_max_backoff: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if ack_timeout_seconds <= 0:
+            raise ValueError("ack_timeout_seconds must be positive")
+        if max_retries < 0:
+            raise ValueError("max_retries cannot be negative")
+        if reconnect_initial_backoff < 0 or reconnect_max_backoff < 0:
+            raise ValueError("reconnect backoff values cannot be negative")
+        if reconnect_initial_backoff > reconnect_max_backoff:
+            raise ValueError("initial reconnect backoff cannot exceed maximum")
+        self._connection_factory = connection_factory
+        self._ack_timeout_seconds = ack_timeout_seconds
+        self._max_retries = max_retries
+        self._initial_backoff = reconnect_initial_backoff
+        self._max_backoff = reconnect_max_backoff
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._stream: ByteStream | None = None
+        self._sequence = 0
+        self._lock = threading.Lock()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._heartbeat_stop = threading.Event()
+
+    def apply(self, command: Command) -> None:
+        if isinstance(command, Stop):
+            self.stop()
+            return
+        command_id, payload = _encode_command(command)
+        self._transact(command_id, payload)
+
+    def stop(self) -> None:
+        self._transact(STOP, b"")
+
+    def heartbeat(self) -> None:
+        """Send one heartbeat to reset the device-side watchdog."""
+        self._transact(HEARTBEAT, b"")
+
+    def start_heartbeat(self, interval_seconds: float = 0.5) -> None:
+        """Start periodic heartbeats on a daemon thread."""
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds must be positive")
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            raise RuntimeError("heartbeat sender is already running")
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(interval_seconds,),
+            name="actuator-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+
+    def stop_heartbeat(self) -> None:
+        """Stop the periodic sender and wait for an in-flight heartbeat."""
+        thread = self._heartbeat_thread
+        if thread is None:
+            return
+        self._heartbeat_stop.set()
+        if thread is not threading.current_thread():
+            thread.join()
+        self._heartbeat_thread = None
+
+    def close(self) -> None:
+        """Close the current stream; the next command lazily reconnects."""
+        self.stop_heartbeat()
+        self._drop_connection()
+
+    def _heartbeat_loop(self, interval_seconds: float) -> None:
+        while not self._heartbeat_stop.is_set():
+            try:
+                self.heartbeat()
+            except (OSError, TimeoutError, CommandRejectedError):
+                logger.exception("Actuator heartbeat failed")
+            if self._heartbeat_stop.wait(interval_seconds):
+                break
+
+    def _transact(self, command_id: int, payload: bytes) -> None:
+        with self._lock:
+            sequence = self._sequence
+            self._sequence = (self._sequence + 1) & 0xFFFF
+            packet = encode_frame(command_id, sequence, payload)
+
+            for attempt in range(self._max_retries + 1):
+                try:
+                    stream = self._get_connection()
+                    self._write_all(stream, packet)
+                    self._wait_for_ack(stream, sequence)
+                    return
+                except CommandRejectedError:
+                    raise
+                except (OSError, TimeoutError) as error:
+                    if isinstance(error, OSError):
+                        self._drop_connection()
+                    if attempt >= self._max_retries:
+                        if isinstance(error, AckTimeoutError):
+                            raise error
+                        raise
+                    self._sleep(min(self._initial_backoff * (2**attempt), self._max_backoff))
+            raise AssertionError("retry loop exited unexpectedly")
+
+    def _get_connection(self) -> ByteStream:
+        if self._stream is None:
+            stream = self._connection_factory()
+            settimeout = getattr(stream, "settimeout", None)
+            if callable(settimeout):
+                settimeout(self._ack_timeout_seconds)
+            elif hasattr(stream, "timeout"):
+                stream.timeout = self._ack_timeout_seconds
+            self._stream = stream
+        return self._stream
+
+    def _drop_connection(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                logger.warning("Failed to close actuator connection", exc_info=True)
+
+    @staticmethod
+    def _write_all(stream: ByteStream, packet: bytes) -> None:
+        offset = 0
+        while offset < len(packet):
+            written = stream.write(packet[offset:])
+            if written <= 0:
+                raise OSError("actuator transport made no write progress")
+            offset += written
+
+    def _read_byte(self, stream: ByteStream, deadline: float) -> int:
+        while self._monotonic() < deadline:
+            chunk = stream.read(1)
+            if chunk:
+                return chunk[0]
+            raise AckTimeoutError("timed out waiting for actuator ACK")
+        raise AckTimeoutError("timed out waiting for actuator ACK")
+
+    def _read_frame(self, stream: ByteStream, deadline: float) -> Frame:
+        while True:
+            if self._read_byte(stream, deadline) != FRAME_START:
+                continue
+            header = bytes(self._read_byte(stream, deadline) for _ in range(4))
+            payload_length = header[3]
+            remainder = bytes(
+                self._read_byte(stream, deadline) for _ in range(payload_length + 2)
+            )
+            try:
+                return decode_frame(bytes((FRAME_START,)) + header + remainder)
+            except FrameError:
+                logger.debug("Ignoring invalid actuator response frame", exc_info=True)
+
+    def _wait_for_ack(self, stream: ByteStream, sequence: int) -> None:
+        deadline = self._monotonic() + self._ack_timeout_seconds
+        while True:
+            frame = self._read_frame(stream, deadline)
+            if frame.sequence != sequence:
+                continue
+            if frame.command_id == ACK and not frame.payload:
+                return
+            if frame.command_id == NACK and len(frame.payload) == 1:
+                raise CommandRejectedError(sequence, frame.payload[0])
