@@ -10,6 +10,7 @@ Deterministic middleware for turning local LLM proposals into bounded hardware c
 - Clamps servo angles to 15°–165°, motor speed to -100%–100%, and PWM duty cycle to 0%–100%. These generic software bounds must be reviewed against the connected hardware before use.
 - Exposes `command_json_schema()` for Ollama's structured-output `format` option; every generated response is still parsed strictly with Pydantic and passed through `SafetyValidator`.
 - `ReliableActuator` sends binary frames with CRC-8/SMBUS checksums, waits for sequence-matched ACK/NACK responses, retries a bounded number of times, and reconnects on serial/socket I/O failures using capped exponential backoff.
+- `BaseActuatorTransport` is the hardware interface. `SerialTransport` uses pyserial; `MockTransport` simulates command ACKs for dry runs and hardware-free tests.
 - `ReliableActuator.start_heartbeat()` sends acknowledged heartbeats independently of LLM requests. The Arduino reference firmware detaches its servo after 2.5 seconds without a valid heartbeat.
 - `ActuatorRuntime` uses bounded prompt and command queues, a dedicated inference worker, and a separate hardware I/O loop. Slow model inference does not stall actuator acknowledgements or the independent heartbeat thread.
 - Structured log records include Unix timestamps, prompt text, inference duration, validated command and parse duration, and per-command ACK round-trip latency. Configure log access and retention carefully because prompt records can contain sensitive user input.
@@ -52,6 +53,20 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 python -m pytest
 ```
+
+Install the optional serial driver when connecting hardware:
+
+```sh
+python -m pip install -e ".[serial]"
+```
+
+Run a validated command without opening a serial port:
+
+```sh
+python -m edge_actuator --dry-run --command '{"kind":"servo_set","angle_deg":180}'
+```
+
+The mock acknowledges the clamped command and logs it; it does not emulate physical motion. For a serial device, pass `--port COM7` (or the platform's device path) and install the serial extra. A malformed command is rejected, the controller sends a stop and enters its fault state, and the CLI exits non-zero. It does not silently re-arm after invalid input.
 
 Example validation:
 

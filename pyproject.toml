@@ -11,6 +11,10 @@ dependencies = ["pydantic>=2.7,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+serial = ["pyserial>=3.5"]
+
+[project.scripts]
+edge-actuator = "edge_actuator.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
