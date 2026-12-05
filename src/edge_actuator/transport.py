@@ -4,6 +4,7 @@ import logging
 import socket
 import threading
 import time
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
@@ -31,6 +32,34 @@ class ByteStream(Protocol):
     def write(self, data: bytes) -> int: ...
 
     def close(self) -> None: ...
+
+
+class BaseActuatorTransport(ABC):
+    """Common lifecycle and command interface for hardware transports."""
+
+    @abstractmethod
+    def apply(self, command: Command) -> None:
+        """Apply one validated actuator command."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Request the actuator's immediate stop behavior."""
+
+    @abstractmethod
+    def heartbeat(self) -> None:
+        """Send one watchdog heartbeat."""
+
+    @abstractmethod
+    def start_heartbeat(self, interval_seconds: float = 0.5) -> None:
+        """Start periodic watchdog heartbeats."""
+
+    @abstractmethod
+    def stop_heartbeat(self) -> None:
+        """Stop the periodic heartbeat sender."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release transport resources."""
 
 
 @dataclass(frozen=True)
@@ -133,7 +162,7 @@ class SocketByteStream:
         self._connection.close()
 
 
-class ReliableActuator:
+class ReliableActuator(BaseActuatorTransport):
     """Send bounded command frames and reconnect after stream failures.
 
     Retries reuse the same sequence so firmware can acknowledge duplicates
@@ -339,3 +368,141 @@ class ReliableActuator:
                 return
             if frame.command_id == NACK and len(frame.payload) == 1:
                 raise CommandRejectedError(sequence, frame.payload[0])
+
+
+class SerialTransport(ReliableActuator):
+    """Reliable framed transport over a pyserial-compatible serial port."""
+
+    def __init__(
+        self,
+        port: str,
+        *,
+        baudrate: int = 115200,
+        ack_timeout_seconds: float = 0.25,
+        max_retries: int = 3,
+        reconnect_initial_backoff: float = 0.05,
+        reconnect_max_backoff: float = 1.0,
+    ) -> None:
+        if not port:
+            raise ValueError("port must not be empty")
+        if baudrate <= 0:
+            raise ValueError("baudrate must be positive")
+
+        def connect() -> ByteStream:
+            try:
+                import serial
+            except ImportError as error:
+                raise RuntimeError(
+                    "SerialTransport requires pyserial; install edge-llm-actuator[serial]"
+                ) from error
+            return serial.Serial(
+                port=port,
+                baudrate=baudrate,
+                timeout=ack_timeout_seconds,
+                write_timeout=ack_timeout_seconds,
+            )
+
+        super().__init__(
+            connect,
+            ack_timeout_seconds=ack_timeout_seconds,
+            max_retries=max_retries,
+            reconnect_initial_backoff=reconnect_initial_backoff,
+            reconnect_max_backoff=reconnect_max_backoff,
+        )
+
+
+class MockTransport(BaseActuatorTransport):
+    """Hardware-free acknowledged transport for dry runs and integration tests."""
+
+    def __init__(
+        self,
+        *,
+        ack_timeout_seconds: float = 0.25,
+        response_delay_seconds: float = 0.0,
+    ) -> None:
+        if ack_timeout_seconds <= 0:
+            raise ValueError("ack_timeout_seconds must be positive")
+        if response_delay_seconds < 0:
+            raise ValueError("response_delay_seconds cannot be negative")
+        self.ack_timeout_seconds = ack_timeout_seconds
+        self.response_delay_seconds = response_delay_seconds
+        self.commands: list[Command] = []
+        self.heartbeat_count = 0
+        self._lock = threading.Lock()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._heartbeat_stop = threading.Event()
+
+    def apply(self, command: Command) -> None:
+        if isinstance(command, Stop):
+            self.stop()
+            return
+        with self._lock:
+            self.commands.append(command)
+        self._acknowledge()
+        logger.info(
+            "mock_actuator_ack",
+            extra={
+                "event": "mock_actuator_ack",
+                "timestamp": time.time(),
+                "command": command.model_dump(mode="json"),
+            },
+        )
+
+    def stop(self) -> None:
+        with self._lock:
+            self.commands.append(Stop(kind="stop"))
+        self._acknowledge()
+        logger.info(
+            "mock_actuator_ack",
+            extra={
+                "event": "mock_actuator_ack",
+                "timestamp": time.time(),
+                "command": {"kind": "stop"},
+            },
+        )
+
+    def heartbeat(self) -> None:
+        with self._lock:
+            self.heartbeat_count += 1
+        self._acknowledge()
+
+    def start_heartbeat(self, interval_seconds: float = 0.5) -> None:
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds must be positive")
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            raise RuntimeError("heartbeat sender is already running")
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(interval_seconds,),
+            name="mock-actuator-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+
+    def stop_heartbeat(self) -> None:
+        thread = self._heartbeat_thread
+        if thread is None:
+            return
+        self._heartbeat_stop.set()
+        if thread is not threading.current_thread():
+            thread.join()
+        self._heartbeat_thread = None
+
+    def close(self) -> None:
+        self.stop_heartbeat()
+
+    def _heartbeat_loop(self, interval_seconds: float) -> None:
+        while not self._heartbeat_stop.is_set():
+            try:
+                self.heartbeat()
+            except AckTimeoutError:
+                logger.exception("Mock actuator heartbeat failed")
+            if self._heartbeat_stop.wait(interval_seconds):
+                break
+
+    def _acknowledge(self) -> None:
+        if self.response_delay_seconds:
+            time.sleep(min(self.response_delay_seconds, self.ack_timeout_seconds))
+        if self.response_delay_seconds >= self.ack_timeout_seconds:
+            raise AckTimeoutError("mock actuator ACK timed out")

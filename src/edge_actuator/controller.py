@@ -3,11 +3,12 @@
 import logging
 import time
 from enum import Enum
-from typing import Callable, Protocol
+from typing import Callable
 
 from pydantic import ValidationError
 
 from .models import Command, Stop, is_emergency_stop, parse_command
+from .transport import BaseActuatorTransport
 
 logger = logging.getLogger(__name__)
 
@@ -18,14 +19,12 @@ class ControllerState(str, Enum):
     FAULT = "fault"
 
 
-class Actuator(Protocol):
-    def apply(self, command: Command) -> None: ...
-
-    def stop(self) -> None: ...
-
-
 class Controller:
-    def __init__(self, actuator: Actuator, watchdog_seconds: float = 1.5) -> None:
+    def __init__(
+        self,
+        actuator: BaseActuatorTransport,
+        watchdog_seconds: float = 1.5,
+    ) -> None:
         if watchdog_seconds <= 0:
             raise ValueError("watchdog_seconds must be positive")
         self._actuator = actuator
