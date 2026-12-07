@@ -21,6 +21,7 @@ MOTOR_SET = 0x02
 PWM_SET = 0x03
 STOP = 0x04
 HEARTBEAT = 0x05
+TELEMETRY = 0x10
 MAX_PAYLOAD_LENGTH = 255
 
 
@@ -60,6 +61,10 @@ class BaseActuatorTransport(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release transport resources."""
+
+    @abstractmethod
+    def set_telemetry_handler(self, handler: Callable[[bytes], None] | None) -> None:
+        """Register a callback for telemetry frames received from the device."""
 
 
 @dataclass(frozen=True)
@@ -200,6 +205,7 @@ class ReliableActuator(BaseActuatorTransport):
         self._lock = threading.Lock()
         self._heartbeat_thread: threading.Thread | None = None
         self._heartbeat_stop = threading.Event()
+        self._telemetry_handler: Callable[[bytes], None] | None = None
 
     def apply(self, command: Command) -> None:
         if isinstance(command, Stop):
@@ -214,6 +220,12 @@ class ReliableActuator(BaseActuatorTransport):
     def heartbeat(self) -> None:
         """Send one heartbeat to reset the device-side watchdog."""
         self._transact(HEARTBEAT, b"")
+
+    def set_telemetry_handler(
+        self,
+        handler: Callable[[bytes], None] | None,
+    ) -> None:
+        self._telemetry_handler = handler
 
     def start_heartbeat(self, interval_seconds: float = 0.5) -> None:
         """Start periodic heartbeats on a daemon thread."""
@@ -362,6 +374,29 @@ class ReliableActuator(BaseActuatorTransport):
         deadline = self._monotonic() + self._ack_timeout_seconds
         while True:
             frame = self._read_frame(stream, deadline)
+            if frame.command_id == TELEMETRY:
+                handler = self._telemetry_handler
+                if handler is not None:
+                    try:
+                        handler(frame.payload)
+                        logger.info(
+                            "sensor_telemetry_received",
+                            extra={
+                                "event": "sensor_telemetry_received",
+                                "timestamp": time.time(),
+                                "sequence": frame.sequence,
+                            },
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Invalid telemetry frame payload",
+                            extra={
+                                "event": "telemetry_rejected",
+                                "timestamp": time.time(),
+                                "sequence": frame.sequence,
+                            },
+                        )
+                continue
             if frame.sequence != sequence:
                 continue
             if frame.command_id == ACK and not frame.payload:
@@ -431,6 +466,7 @@ class MockTransport(BaseActuatorTransport):
         self._lock = threading.Lock()
         self._heartbeat_thread: threading.Thread | None = None
         self._heartbeat_stop = threading.Event()
+        self._telemetry_handler: Callable[[bytes], None] | None = None
 
     def apply(self, command: Command) -> None:
         if isinstance(command, Stop):
@@ -465,6 +501,19 @@ class MockTransport(BaseActuatorTransport):
         with self._lock:
             self.heartbeat_count += 1
         self._acknowledge()
+
+    def set_telemetry_handler(
+        self,
+        handler: Callable[[bytes], None] | None,
+    ) -> None:
+        self._telemetry_handler = handler
+
+    def emit_telemetry(self, payload: bytes | str) -> None:
+        """Deliver a mock device telemetry frame to the registered receiver."""
+        if self._telemetry_handler is None:
+            raise RuntimeError("no telemetry handler is registered")
+        encoded = payload.encode("utf-8") if isinstance(payload, str) else payload
+        self._telemetry_handler(encoded)
 
     def start_heartbeat(self, interval_seconds: float = 0.5) -> None:
         if interval_seconds <= 0:

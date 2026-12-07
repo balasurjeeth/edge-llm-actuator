@@ -13,6 +13,7 @@ Deterministic middleware for turning local LLM proposals into bounded hardware c
 - `BaseActuatorTransport` is the hardware interface. `SerialTransport` uses pyserial; `MockTransport` simulates command ACKs for dry runs and hardware-free tests.
 - `ReliableActuator.start_heartbeat()` sends acknowledged heartbeats independently of LLM requests. The Arduino reference firmware detaches its servo after 2.5 seconds without a valid heartbeat.
 - `ActuatorRuntime` uses bounded prompt and command queues, a dedicated inference worker, and a separate hardware I/O loop. Slow model inference does not stall actuator acknowledgements or the independent heartbeat thread.
+- Telemetry frames are validated into timestamped snapshots and injected alongside each user request. Optional `SensorSafetyPolicy` limits are enforced locally before command application; the LLM's interpretation is never the safety interlock.
 - Structured log records include Unix timestamps, prompt text, inference duration, validated command and parse duration, and per-command ACK round-trip latency. Configure log access and retention carefully because prompt records can contain sensitive user input.
 - The reference Arduino firmware uses a `millis()`-driven servo ramp and continues servicing the serial input between motion updates; `stop` immediately detaches the servo.
 - Starts in `safe`; commands are accepted only after an explicit `arm()`, which sends a stop first.
@@ -24,7 +25,7 @@ Deterministic middleware for turning local LLM proposals into bounded hardware c
 
 `ReliableActuator` accepts a connection factory that returns a serial-like byte stream. Configure serial reads with a timeout no longer than the ACK timeout. For TCP, wrap the connected socket in `SocketByteStream`.
 
-Each packet is `START (0xA5), command_id, sequence (uint16 big-endian), payload_length (uint8), payload, CRC8, END (0x5A)`. CRC-8/SMBUS (polynomial `0x07`, initial value `0`) covers `command_id` through the payload. Command IDs and payloads are: `0x01` servo angle (one unsigned byte), `0x02` motor speed (one signed two's-complement byte), `0x03` PWM percentage (one unsigned byte), and `0x04` stop (empty). Firmware replies using the same frame layout: `0x06` ACK with an empty payload, or `0x15` NACK with one error-code byte.
+Each packet is `START (0xA5), command_id, sequence (uint16 big-endian), payload_length (uint8), payload, CRC8, END (0x5A)`. CRC-8/SMBUS (polynomial `0x07`, initial value `0`) covers `command_id` through the payload. Command IDs and payloads are: `0x01` servo angle (one unsigned byte), `0x02` motor speed (one signed two's-complement byte), `0x03` PWM percentage (one unsigned byte), and `0x04` stop (empty). Firmware replies using the same frame layout: `0x06` ACK with an empty payload, or `0x15` NACK with one error-code byte. Telemetry uses device frame ID `0x10` with a UTF-8 JSON object as payload; current fields are `distance_cm`, `tilt_x_deg`, `tilt_y_deg`, `current_ma`, and `limit_switches`. Unknown fields, invalid ranges, and empty snapshots are rejected.
 
 Command ID `0x05` is a heartbeat with an empty payload. The host can keep it running independently of command generation:
 
@@ -38,9 +39,48 @@ finally:
     actuator.close()
 ```
 
-Retries reuse the same sequence number. Firmware should deduplicate already-applied sequence numbers and return the prior ACK, since the first ACK may have been lost. Commands are absolute set operations, making retransmission idempotent. Validate CRC, frame boundaries, length, command ID, and payload bounds in firmware before applying any output. The reference sketch at `firmware/arduino_safe_actuator/arduino_safe_actuator.ino` implements the servo, stop, and heartbeat commands; it deliberately NACKs motor/PWM commands until those outputs are implemented for the actual hardware.
+For closed-loop control, register a telemetry store on the runtime. The device sends telemetry before the ACK to each heartbeat; snapshots older than the configured maximum age fail closed:
 
-The sketch detaches its servo on `stop` and after 2.5 seconds without a heartbeat. It ramps between servo targets over 600 ms with `millis()` and checks up to 32 serial bytes on each loop pass so motion updates and stop packets are serviced without `delay()`. A heartbeat must be fresh before servo movement is accepted. `stop` is the firmware's immediate stop frame; host-side E-STOP input must map to this command. A detached servo is not necessarily a mechanically safe pose, so choose and validate the failsafe behavior for the real mechanism. This protocol requires matching firmware support and does not guarantee a physical stop.
+```python
+from edge_actuator import (
+    ActuatorRuntime,
+    Controller,
+    ReliableActuator,
+    SensorSafetyPolicy,
+    TelemetryStore,
+    command_json_schema,
+)
+
+actuator = ReliableActuator(connection_factory)
+telemetry = TelemetryStore()
+controller = Controller(actuator)
+controller.arm()
+
+def propose_command(context_json: str) -> str:
+    response = ollama.chat(
+        model="your-model",
+        messages=[{"role": "user", "content": context_json}],
+        format=command_json_schema(),
+    )
+    return response.message.content
+
+with ActuatorRuntime(
+    controller,
+    propose_command,
+    heartbeat_sender=actuator,
+    telemetry_store=telemetry,
+    telemetry_source=actuator,
+    telemetry_max_age_seconds=2.5,
+    safety_policy=SensorSafetyPolicy(max_current_ma=1800),
+) as runtime:
+    future = runtime.submit_prompt("Move toward the object")
+```
+
+The JSON inference context contains both the request and a sensor snapshot with host receive time and age. Configure `SensorSafetyPolicy` with actual, calibrated thresholds: current/tilt/distance thresholds require their corresponding reading, and active limit switches reject motion by default. Missing or stale telemetry fails closed when telemetry context is enabled. No safe threshold can be inferred for arbitrary hardware.
+
+Retries reuse the same sequence number. Firmware should deduplicate already-applied sequence numbers and return the prior ACK, since the first ACK may have been lost. Commands are absolute set operations, making retransmission idempotent. Validate CRC, frame boundaries, length, command ID, and payload bounds in firmware before applying any output. The reference sketch at `firmware/arduino_safe_actuator/arduino_safe_actuator.ino` implements the servo, stop, heartbeat, and two active-low limit-switch telemetry fields; it deliberately NACKs motor/PWM commands until those outputs are implemented for the actual hardware.
+
+The sketch detaches its servo on `stop` and after 2.5 seconds without a heartbeat. It ramps between servo targets over 600 ms with `millis()` and checks up to 32 serial bytes on each loop pass so motion updates and stop packets are serviced without `delay()`. A heartbeat must be fresh before servo movement is accepted. `stop` is the firmware's immediate stop frame; host-side E-STOP input must map to this command. The sample limit switches use `INPUT_PULLUP` on pins 2 and 3, with pressed switches reported as bits 0 and 1 in `limit_switches`; adapt wiring and sensor reporting to the actual assembly. A detached servo is not necessarily a mechanically safe pose, so choose and validate the failsafe behavior for the real mechanism. This protocol requires matching firmware support and does not guarantee a physical stop.
 
 ## Development
 

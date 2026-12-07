@@ -1,4 +1,5 @@
 #include <Servo.h>
+#include <stdio.h>
 
 namespace {
 const uint8_t FRAME_START = 0xA5;
@@ -10,8 +11,11 @@ const uint8_t MOTOR_SET = 0x02;
 const uint8_t PWM_SET = 0x03;
 const uint8_t STOP = 0x04;
 const uint8_t HEARTBEAT = 0x05;
+const uint8_t TELEMETRY = 0x10;
 
 const uint8_t SERVO_PIN = 9;
+const uint8_t LIMIT_SWITCH_A_PIN = 2;
+const uint8_t LIMIT_SWITCH_B_PIN = 3;
 const int SERVO_MIN_DEG = 15;
 const int SERVO_MAX_DEG = 165;
 const int SERVO_REST_DEG = 90;
@@ -66,7 +70,10 @@ uint8_t crc8(const uint8_t *data, uint8_t length) {
 
 void sendFrame(uint8_t command, uint16_t sequence, const uint8_t *payload,
                uint8_t payloadLength) {
-  uint8_t body[5];
+  uint8_t body[32];
+  if (payloadLength > sizeof(body) - 4) {
+    return;
+  }
   body[0] = command;
   body[1] = static_cast<uint8_t>(sequence >> 8);
   body[2] = static_cast<uint8_t>(sequence);
@@ -78,6 +85,25 @@ void sendFrame(uint8_t command, uint16_t sequence, const uint8_t *payload,
   Serial.write(body, 4 + payloadLength);
   Serial.write(crc8(body, 4 + payloadLength));
   Serial.write(FRAME_END);
+}
+
+void sendTelemetry(uint16_t sequence) {
+  uint8_t limitSwitches = 0;
+  if (digitalRead(LIMIT_SWITCH_A_PIN) == LOW) {
+    limitSwitches |= 0x01;
+  }
+  if (digitalRead(LIMIT_SWITCH_B_PIN) == LOW) {
+    limitSwitches |= 0x02;
+  }
+  char payload[32];
+  const int payloadLength =
+      snprintf(payload, sizeof(payload), "{\"limit_switches\":%u}",
+               static_cast<unsigned int>(limitSwitches));
+  if (payloadLength > 0 && payloadLength < static_cast<int>(sizeof(payload))) {
+    sendFrame(TELEMETRY, sequence,
+              reinterpret_cast<const uint8_t *>(payload),
+              static_cast<uint8_t>(payloadLength));
+  }
 }
 
 void sendResult(uint8_t response, uint16_t sequence, uint8_t error) {
@@ -128,6 +154,7 @@ void processCommand(uint8_t command, uint16_t sequence, const uint8_t *payload,
       heartbeatSeen = true;
       watchdogTripped = false;
       lastHeartbeatAt = now;
+      sendTelemetry(sequence);
     }
   } else if (command == STOP) {
     if (payloadLength != 0) {
@@ -259,6 +286,8 @@ void checkWatchdog(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
+  pinMode(LIMIT_SWITCH_A_PIN, INPUT_PULLUP);
+  pinMode(LIMIT_SWITCH_B_PIN, INPUT_PULLUP);
   lastHeartbeatAt = millis();
   servo.detach();
 }
