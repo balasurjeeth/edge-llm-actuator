@@ -1,3 +1,4 @@
+import json
 import logging
 import queue
 import threading
@@ -7,9 +8,16 @@ import pytest
 from edge_actuator import (
     ACK,
     HEARTBEAT,
+    TELEMETRY,
     Controller,
+    ControllerState,
+    MockTransport,
     ReliableActuator,
+    SensorSafetyError,
+    SensorSafetyPolicy,
     ServoSet,
+    TelemetryStore,
+    TelemetryUnavailableError,
     decode_frame,
     encode_frame,
 )
@@ -155,3 +163,159 @@ def test_runtime_rejects_prompts_when_bounded_queue_is_full() -> None:
     finally:
         release_inference.set()
         runtime.close()
+
+
+def test_fresh_telemetry_is_injected_into_inference_context() -> None:
+    store = TelemetryStore()
+    store.publish_json(
+        '{"distance_cm":23.5,"current_ma":320,"limit_switches":0}'
+    )
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    seen_context = []
+    runtime = ActuatorRuntime(
+        controller,
+        lambda context: (
+            seen_context.append(json.loads(context))
+            or '{"kind":"servo_set","angle_deg":90}'
+        ),
+        telemetry_store=store,
+        telemetry_source=transport,
+    )
+    runtime.start()
+    future = runtime.submit_prompt("Track the nearby object")
+    try:
+        assert future.result(timeout=1) == ServoSet(
+            kind="servo_set", angle_deg=90
+        )
+    finally:
+        runtime.close()
+
+    assert seen_context[0]["user_request"] == "Track the nearby object"
+    assert seen_context[0]["telemetry"]["distance_cm"] == 23.5
+    assert seen_context[0]["telemetry"]["current_ma"] == 320
+
+
+def test_framed_device_telemetry_flows_into_runtime_context() -> None:
+    telemetry_received = threading.Event()
+
+    def telemetry_then_ack(stream: FakeStream, packet: bytes) -> None:
+        request = decode_frame(packet)
+        if request.command_id == HEARTBEAT:
+            stream.incoming.extend(
+                encode_frame(
+                    TELEMETRY,
+                    request.sequence,
+                    b'{"distance_cm":18.0,"limit_switches":0}',
+                )
+            )
+        respond(stream, packet)
+
+    stream = FakeStream(on_packet=telemetry_then_ack)
+    actuator = ReliableActuator(lambda: stream)
+
+    class SignalingTelemetryStore(TelemetryStore):
+        def publish_json(self, payload):
+            snapshot = super().publish_json(payload)
+            telemetry_received.set()
+            return snapshot
+
+    store = SignalingTelemetryStore()
+    controller = Controller(actuator)
+    controller.arm()
+    observed = threading.Event()
+    contexts = []
+
+    def propose(context: str) -> str:
+        contexts.append(json.loads(context))
+        observed.set()
+        return '{"kind":"servo_set","angle_deg":90}'
+
+    runtime = ActuatorRuntime(
+        controller,
+        propose,
+        heartbeat_sender=actuator,
+        heartbeat_interval_seconds=0.01,
+        telemetry_store=store,
+        telemetry_source=actuator,
+    )
+    runtime.start()
+    try:
+        assert telemetry_received.wait(timeout=1)
+        future = runtime.submit_prompt("Move toward the object")
+        assert observed.wait(timeout=1)
+        future.result(timeout=1)
+    finally:
+        runtime.close()
+
+    assert contexts[0]["telemetry"]["distance_cm"] == 18.0
+    assert contexts[0]["telemetry"]["limit_switches"] == 0
+
+
+def test_sensor_safety_interlock_stops_when_load_exceeds_limit() -> None:
+    store = TelemetryStore()
+    store.publish_json(
+        '{"current_ma":1500,"limit_switches":0}'
+    )
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: '{"kind":"servo_set","angle_deg":90}',
+        telemetry_store=store,
+        telemetry_source=transport,
+        safety_policy=SensorSafetyPolicy(max_current_ma=1000),
+    )
+    runtime.start()
+    future = runtime.submit_prompt("Continue moving")
+    try:
+        with pytest.raises(SensorSafetyError, match="current"):
+            future.result(timeout=1)
+    finally:
+        runtime.close()
+
+    assert controller.state is ControllerState.FAULT
+    assert transport.commands[-1].kind == "stop"
+
+
+@pytest.mark.parametrize(
+    ("publish_snapshot", "age_seconds", "error_message"),
+    [
+        (False, 0.0, "no valid sensor telemetry"),
+        (True, 3.0, "stale"),
+    ],
+)
+def test_runtime_fails_closed_when_telemetry_is_missing_or_stale(
+    publish_snapshot: bool,
+    age_seconds: float,
+    error_message: str,
+) -> None:
+    clock = [0.0]
+    store = TelemetryStore(monotonic=lambda: clock[0])
+    if publish_snapshot:
+        store.publish_json('{"limit_switches":0}')
+        clock[0] += age_seconds
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: '{"kind":"servo_set","angle_deg":90}',
+        telemetry_store=store,
+        telemetry_source=transport,
+    )
+    runtime.start()
+    missing = runtime.submit_prompt("Move")
+    try:
+        with pytest.raises(
+            TelemetryUnavailableError,
+            match=error_message,
+        ):
+            missing.result(timeout=1)
+    finally:
+        runtime.close()
+
+    assert controller.state is ControllerState.FAULT
+    assert transport.commands[-1].kind == "stop"

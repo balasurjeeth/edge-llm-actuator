@@ -13,6 +13,14 @@ from .models import (
     parse_command,
 )
 from .runtime import ActuatorRuntime
+from .telemetry import (
+    SensorSafetyError,
+    SensorSafetyPolicy,
+    TelemetrySnapshot,
+    TelemetryStore,
+    TelemetryUnavailableError,
+    parse_telemetry_json,
+)
 from .transport import (
     ACK,
     NACK,
@@ -26,6 +34,7 @@ from .transport import (
     ReliableActuator,
     SerialTransport,
     SocketByteStream,
+    TELEMETRY,
     crc8,
     decode_frame,
     encode_frame,
@@ -49,10 +58,17 @@ __all__ = [
     "AckTimeoutError",
     "ACK",
     "NACK",
+    "TELEMETRY",
     "ActuatorRuntime",
     "BaseActuatorTransport",
     "MockTransport",
     "SerialTransport",
+    "SensorSafetyError",
+    "SensorSafetyPolicy",
+    "TelemetrySnapshot",
+    "TelemetryStore",
+    "TelemetryUnavailableError",
+    "parse_telemetry_json",
     "command_json_schema",
     "crc8",
     "decode_frame",

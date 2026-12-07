@@ -11,6 +11,7 @@ from edge_actuator import (
     MotorSet,
     ReliableActuator,
     ServoSet,
+    TELEMETRY,
     crc8,
     decode_frame,
     encode_frame,
@@ -209,3 +210,27 @@ def test_periodic_heartbeat_interval_must_be_positive() -> None:
 
     with pytest.raises(ValueError, match="interval_seconds"):
         actuator.start_heartbeat(interval_seconds=0)
+
+
+def test_sensor_telemetry_frames_are_dispatched_before_command_ack() -> None:
+    telemetry_payloads = []
+
+    def telemetry_then_ack(stream: FakeStream, packet: bytes) -> None:
+        request = decode_frame(packet)
+        if request.command_id == 0x05:
+            stream.incoming.extend(
+                encode_frame(
+                    TELEMETRY,
+                    request.sequence,
+                    b'{"limit_switches":0}',
+                )
+            )
+        respond(stream, packet)
+
+    stream = FakeStream(on_packet=telemetry_then_ack)
+    actuator = ReliableActuator(lambda: stream)
+    actuator.set_telemetry_handler(telemetry_payloads.append)
+
+    actuator.heartbeat()
+
+    assert telemetry_payloads == [b'{"limit_switches":0}']

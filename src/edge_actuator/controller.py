@@ -45,6 +45,11 @@ class Controller:
         logger.info("Controller armed after sending a stop")
 
     def handle_json(self, payload: str) -> Command:
+        command = self.validate_json(payload)
+        return self.handle_command(command)
+
+    def validate_json(self, payload: str) -> Command:
+        """Parse and validate a proposal without sending it to the actuator."""
         if self._state is not ControllerState.ARMED:
             raise RuntimeError(f"controller is {self._state.value}, not armed")
         parse_started = time.perf_counter()
@@ -71,7 +76,7 @@ class Controller:
                 "parse_ms": (time.perf_counter() - parse_started) * 1000,
             },
         )
-        return self.handle_command(command)
+        return command
 
     def handle_command(self, command: Command) -> Command:
         """Apply an already validated command on the hardware I/O thread."""
