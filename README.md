@@ -13,6 +13,7 @@ Deterministic middleware for turning local LLM proposals into bounded hardware c
 - `BaseActuatorTransport` is the hardware interface. `SerialTransport` uses pyserial; `MockTransport` simulates command ACKs for dry runs and hardware-free tests.
 - `ReliableActuator.start_heartbeat()` sends acknowledged heartbeats independently of LLM requests. The Arduino reference firmware detaches its servo after 2.5 seconds without a valid heartbeat.
 - `ActuatorRuntime` uses bounded prompt and command queues, a dedicated inference worker, and a separate hardware I/O loop. Slow model inference does not stall actuator acknowledgements or the independent heartbeat thread.
+- Macro proposals can use timed keyframes with linear or ease-in-out interpolation across servo, motor, and PWM target types. High-priority commands and sensor interlocks interrupt the remaining keyframes without sending a rollback target.
 - Telemetry frames are validated into timestamped snapshots and injected alongside each user request. Optional `SensorSafetyPolicy` limits are enforced locally before command application; the LLM's interpretation is never the safety interlock.
 - Structured log records include Unix timestamps, prompt text, inference duration, validated command and parse duration, and per-command ACK round-trip latency. Configure log access and retention carefully because prompt records can contain sensitive user input.
 - The reference Arduino firmware uses a `millis()`-driven servo ramp and continues servicing the serial input between motion updates; `stop` immediately detaches the servo.
@@ -108,17 +109,33 @@ python -m edge_actuator --dry-run --command '{"kind":"servo_set","angle_deg":180
 
 The mock acknowledges the clamped command and logs it; it does not emulate physical motion. For a serial device, pass `--port COM7` (or the platform's device path) and install the serial extra. A malformed command is rejected, the controller sends a stop and enters its fault state, and the CLI exits non-zero. It does not silently re-arm after invalid input.
 
+For macro-capable model output, pass `action_json_schema()` as the structured-output schema. A sequence starts at time zero, uses increasing `at_ms` values, and can target each supported actuator type once per keyframe:
+
+```json
+{
+  "kind": "sequence",
+  "name": "wave",
+  "keyframes": [
+    {"at_ms": 0, "actions": [{"kind": "servo_set", "angle_deg": 90}]},
+    {"at_ms": 600, "easing": "ease_in_out", "actions": [{"kind": "servo_set", "angle_deg": 120}]},
+    {"at_ms": 1200, "easing": "linear", "actions": [{"kind": "servo_set", "angle_deg": 90}]}
+  ]
+}
+```
+
+The runtime interpolates between matching numeric targets at a bounded tick interval. `runtime.submit_command(command, high_priority=True)` interrupts an active sequence and queues a validated command ahead of inference proposals; `runtime.interrupt_sequence()` cancels the remaining keyframes while leaving the last applied target unchanged. Sensor interlocks also cancel active sequences and request a stop. Cancellation cannot interrupt a transport call already awaiting ACK, so keep transport ACK timeouts bounded. Actual simultaneous multi-axis timing depends on the transport and firmware; the reference firmware currently supports only one servo.
+
 Example validation:
 
 ```python
 import ollama
-from edge_actuator import ActuatorRuntime, Controller, ReliableActuator, command_json_schema
+from edge_actuator import ActuatorRuntime, Controller, ReliableActuator, action_json_schema
 
 def propose_command(text: str) -> str:
     response = ollama.chat(
         model="your-model",
         messages=[{"role": "user", "content": text}],
-        format=command_json_schema(),
+        format=action_json_schema(),
     )
     return response.message.content
 
