@@ -12,7 +12,14 @@ from .models import (
     is_emergency_stop,
     parse_command,
 )
-from .runtime import ActuatorRuntime
+from .runtime import ActuatorRuntime, SequenceResult
+from .sequences import (
+    ActionKeyframe,
+    ActionSequence,
+    Easing,
+    action_json_schema,
+    parse_action,
+)
 from .telemetry import (
     SensorSafetyError,
     SensorSafetyPolicy,
@@ -47,6 +54,7 @@ __all__ = [
     "ControllerState",
     "Frame",
     "FrameError",
+    "Easing",
     "HEARTBEAT",
     "MotorSet",
     "PwmSet",
@@ -60,6 +68,9 @@ __all__ = [
     "NACK",
     "TELEMETRY",
     "ActuatorRuntime",
+    "SequenceResult",
+    "ActionKeyframe",
+    "ActionSequence",
     "BaseActuatorTransport",
     "MockTransport",
     "SerialTransport",
@@ -70,9 +81,11 @@ __all__ = [
     "TelemetryUnavailableError",
     "parse_telemetry_json",
     "command_json_schema",
+    "action_json_schema",
     "crc8",
     "decode_frame",
     "encode_frame",
     "is_emergency_stop",
     "parse_command",
+    "parse_action",
 ]

@@ -2,6 +2,7 @@ import json
 import logging
 import queue
 import threading
+import time
 
 import pytest
 
@@ -13,9 +14,11 @@ from edge_actuator import (
     ControllerState,
     MockTransport,
     ReliableActuator,
-    SensorSafetyError,
     SensorSafetyPolicy,
+    SensorSafetyError,
+    SequenceResult,
     ServoSet,
+    Stop,
     TelemetryStore,
     TelemetryUnavailableError,
     decode_frame,
@@ -319,3 +322,190 @@ def test_runtime_fails_closed_when_telemetry_is_missing_or_stale(
 
     assert controller.state is ControllerState.FAULT
     assert transport.commands[-1].kind == "stop"
+
+
+def test_runtime_executes_eased_sequence_and_reports_completion() -> None:
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: (
+            '{"kind":"sequence","name":"wave","keyframes":['
+            '{"at_ms":0,"actions":[{"kind":"servo_set","angle_deg":90},'
+            '{"kind":"pwm_set","pwm_pct":20}]},'
+            '{"at_ms":120,"easing":"ease_in_out","actions":['
+            '{"kind":"servo_set","angle_deg":120},'
+            '{"kind":"pwm_set","pwm_pct":40}]}]}'
+        ),
+        sequence_tick_seconds=0.02,
+    )
+    runtime.start()
+    future = runtime.submit_prompt("Wave hello")
+    try:
+        result = future.result(timeout=2)
+    finally:
+        runtime.close()
+
+    assert result == SequenceResult(
+        name="wave",
+        completed=True,
+        interrupted=False,
+    )
+    servo_values = [
+        command.angle_deg
+        for command in transport.commands
+        if isinstance(command, ServoSet)
+    ]
+    assert servo_values[0] == 90
+    assert servo_values[-1] == 120
+    assert servo_values[1] == 92
+    assert any(90 < value < 120 for value in servo_values)
+    assert any(command.kind == "pwm_set" for command in transport.commands)
+
+
+def test_runtime_preserves_single_command_clamping() -> None:
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: '{"kind":"servo_set","angle_deg":180}',
+    )
+    runtime.start()
+    future = runtime.submit_prompt("Move to the upper limit")
+    try:
+        result = future.result(timeout=1)
+    finally:
+        runtime.close()
+
+    assert result == ServoSet(kind="servo_set", angle_deg=165)
+
+
+def test_high_priority_command_interrupts_sequence_without_rollback() -> None:
+    first_motion_sent = threading.Event()
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: (
+            '{"kind":"sequence","name":"long_move","keyframes":['
+            '{"at_ms":0,"actions":[{"kind":"servo_set","angle_deg":90}]},'
+            '{"at_ms":5000,"actions":[{"kind":"servo_set","angle_deg":150}]}]}'
+        ),
+        sequence_tick_seconds=0.02,
+    )
+    runtime.start()
+    sequence_future = runtime.submit_prompt("Start long move")
+
+    def wait_for_motion() -> bool:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if any(isinstance(command, ServoSet) for command in transport.commands):
+                first_motion_sent.set()
+                return True
+            first_motion_sent.wait(timeout=0.01)
+        return False
+
+    try:
+        assert wait_for_motion()
+        high_priority_future = runtime.submit_command(
+            ServoSet(kind="servo_set", angle_deg=110),
+            high_priority=True,
+        )
+        result = sequence_future.result(timeout=1)
+        applied = high_priority_future.result(timeout=1)
+    finally:
+        runtime.close()
+
+    assert result == SequenceResult(
+        name="long_move",
+        completed=False,
+        interrupted=True,
+    )
+    assert applied == ServoSet(kind="servo_set", angle_deg=110)
+    servo_values = [
+        command.angle_deg
+        for command in transport.commands
+        if isinstance(command, ServoSet)
+    ]
+    assert servo_values[-1] == 110
+    assert 150 not in servo_values
+
+
+def test_high_priority_stop_bypasses_telemetry_interlocks() -> None:
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: '{"kind":"servo_set","angle_deg":90}',
+        telemetry_store=TelemetryStore(),
+        telemetry_source=transport,
+        safety_policy=SensorSafetyPolicy(max_current_ma=1000),
+    )
+    runtime.start()
+    future = runtime.submit_command(
+        Stop(kind="stop"),
+        high_priority=True,
+    )
+    try:
+        result = future.result(timeout=1)
+    finally:
+        runtime.close()
+
+    assert result.kind == "stop"
+    assert controller.state is ControllerState.ARMED
+
+
+def test_sensor_trigger_interrupts_active_sequence_and_stops() -> None:
+    first_motion_sent = threading.Event()
+    transport = MockTransport()
+    store = TelemetryStore()
+    controller = Controller(transport)
+    controller.arm()
+    store.publish_json('{"current_ma":100}')
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: (
+            '{"kind":"sequence","name":"sensor_guarded","keyframes":['
+            '{"at_ms":0,"actions":[{"kind":"servo_set","angle_deg":90}]},'
+            '{"at_ms":5000,"actions":[{"kind":"servo_set","angle_deg":150}]}]}'
+        ),
+        telemetry_store=store,
+        telemetry_source=transport,
+        safety_policy=SensorSafetyPolicy(
+            max_current_ma=1000,
+            require_clear_limit_switches=False,
+        ),
+        sequence_tick_seconds=0.02,
+    )
+    runtime.start()
+    sequence_future = runtime.submit_prompt("Begin guarded motion")
+
+    def motion_started() -> bool:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if any(isinstance(command, ServoSet) for command in transport.commands):
+                first_motion_sent.set()
+                return True
+            first_motion_sent.wait(timeout=0.01)
+        return False
+
+    try:
+        assert motion_started()
+        transport.emit_telemetry('{"current_ma":1200}')
+        result = sequence_future.result(timeout=1)
+        stop_applied = False
+        for _ in range(100):
+            if transport.commands[-1].kind == "stop":
+                stop_applied = True
+                break
+            threading.Event().wait(0.01)
+    finally:
+        runtime.close()
+
+    assert result.interrupted
+    assert stop_applied
+    assert controller.state is ControllerState.FAULT

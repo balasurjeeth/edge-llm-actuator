@@ -1,6 +1,7 @@
 """Bounded producer-consumer runtime for inference and actuator I/O."""
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -8,14 +9,23 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
+from pydantic import ValidationError
+
 from .controller import Controller
-from .models import Command
+from .models import Command, Stop
 from .telemetry import (
     SensorSafetyError,
     SensorSafetyPolicy,
     TelemetrySnapshot,
     TelemetryStore,
     TelemetryUnavailableError,
+)
+from .sequences import (
+    ActionSequence,
+    frame_stops,
+    frame_targets,
+    interpolation_points,
+    parse_action,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,9 +45,19 @@ class TelemetrySource(Protocol):
 
 
 @dataclass(frozen=True)
+class SequenceResult:
+    name: str
+    completed: bool
+    interrupted: bool
+
+
+ActuatorResult = Command | ActionSequence | SequenceResult
+
+
+@dataclass(frozen=True)
 class _Prompt:
     text: str
-    future: Future[Command]
+    future: Future[ActuatorResult]
     submitted_at: float
 
 
@@ -45,7 +65,7 @@ class _Prompt:
 class _CommandProposal:
     text: str
     payload: str
-    future: Future[Command]
+    future: Future[ActuatorResult]
     submitted_at: float
     inference_ms: float
 
@@ -53,8 +73,8 @@ class _CommandProposal:
 class ActuatorRuntime:
     """Run inference and hardware I/O on separate threads with bounded queues.
 
-    ``submit_prompt`` returns a future completed only after the hardware command
-    has been parsed, applied, and acknowledged by the actuator.
+    ``submit_prompt`` returns a future completed after its validated command or
+    full keyframe sequence has been applied and acknowledged by the actuator.
     """
 
     def __init__(
@@ -65,6 +85,7 @@ class ActuatorRuntime:
         queue_size: int = 8,
         heartbeat_sender: HeartbeatSender | None = None,
         heartbeat_interval_seconds: float = 0.5,
+        sequence_tick_seconds: float = 0.05,
         telemetry_store: TelemetryStore | None = None,
         telemetry_source: TelemetrySource | None = None,
         telemetry_max_age_seconds: float = 2.5,
@@ -76,6 +97,8 @@ class ActuatorRuntime:
             raise ValueError("queue_size must be positive")
         if heartbeat_interval_seconds <= 0:
             raise ValueError("heartbeat_interval_seconds must be positive")
+        if sequence_tick_seconds <= 0:
+            raise ValueError("sequence_tick_seconds must be positive")
         if telemetry_max_age_seconds <= 0:
             raise ValueError("telemetry_max_age_seconds must be positive")
         if telemetry_store is not None and telemetry_source is None:
@@ -88,8 +111,10 @@ class ActuatorRuntime:
         self._command_queue: queue.Queue[_CommandProposal | None] = queue.Queue(
             queue_size
         )
+        self._priority_queue: queue.Queue[_CommandProposal] = queue.Queue(queue_size)
         self._heartbeat_sender = heartbeat_sender
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._sequence_tick_seconds = sequence_tick_seconds
         self._telemetry_store = telemetry_store
         self._telemetry_source = telemetry_source
         self._telemetry_max_age_seconds = telemetry_max_age_seconds
@@ -97,6 +122,13 @@ class ActuatorRuntime:
         self._monotonic = monotonic
         self._perf_counter = perf_counter
         self._lifecycle_lock = threading.Lock()
+        self._sequence_lock = threading.Lock()
+        self._active_sequence_cancel: threading.Event | None = None
+        self._active_sequence_name: str | None = None
+        self._sensor_interlock_lock = threading.Lock()
+        self._sensor_interlock_active = False
+        self._safety_stop_event = threading.Event()
+        self._safety_stop_reason: str | None = None
         self._running = False
         self._inference_thread = threading.Thread(
             target=self._inference_loop,
@@ -118,7 +150,7 @@ class ActuatorRuntime:
         try:
             if self._telemetry_store is not None and self._telemetry_source is not None:
                 self._telemetry_source.set_telemetry_handler(
-                    self._telemetry_store.publish_json
+                    self._receive_telemetry
                 )
             if self._heartbeat_sender is not None:
                 self._heartbeat_sender.start_heartbeat(
@@ -135,9 +167,9 @@ class ActuatorRuntime:
                 self._telemetry_source.set_telemetry_handler(None)
             raise
 
-    def submit_prompt(self, text: str) -> Future[Command]:
+    def submit_prompt(self, text: str) -> Future[ActuatorResult]:
         """Queue a prompt without blocking; fail explicitly when the queue is full."""
-        future: Future[Command] = Future()
+        future: Future[ActuatorResult] = Future()
         submitted_at = self._monotonic()
         logger.info(
             "prompt_queued",
@@ -164,12 +196,56 @@ class ActuatorRuntime:
                 raise
         return future
 
+    def submit_command(
+        self,
+        command: Command,
+        *,
+        high_priority: bool = True,
+    ) -> Future[ActuatorResult]:
+        """Queue a prevalidated command, optionally interrupting active motion."""
+        future: Future[ActuatorResult] = Future()
+        proposal = _CommandProposal(
+            text=f"priority command: {command.kind}",
+            payload=command.model_dump_json(),
+            future=future,
+            submitted_at=self._monotonic(),
+            inference_ms=0.0,
+        )
+        with self._lifecycle_lock:
+            if not self._running:
+                raise RuntimeError("actuator runtime is not running")
+            target_queue = self._priority_queue if high_priority else self._command_queue
+            target_queue.put_nowait(proposal)
+        if high_priority:
+            self.interrupt_sequence(f"high-priority command: {command.kind}")
+        return future
+
+    def interrupt_sequence(self, reason: str = "sequence interrupted") -> bool:
+        """Interrupt active keyframes without issuing a rollback movement."""
+        with self._sequence_lock:
+            cancellation = self._active_sequence_cancel
+            sequence_name = self._active_sequence_name
+            if cancellation is None or cancellation.is_set():
+                return False
+            cancellation.set()
+        logger.info(
+            "sequence_interrupted",
+            extra={
+                "event": "sequence_interrupted",
+                "timestamp": time.time(),
+                "sequence": sequence_name,
+                "reason": reason,
+            },
+        )
+        return True
+
     def close(self) -> None:
         """Drain accepted prompts and commands, then stop periodic heartbeats."""
         with self._lifecycle_lock:
             if not self._running:
                 return
             self._running = False
+        self.interrupt_sequence("runtime closing")
         self._prompt_queue.put(None)
         self._inference_thread.join()
         self._command_queue.put(None)
@@ -254,29 +330,61 @@ class ActuatorRuntime:
                 self._prompt_queue.task_done()
 
     def _io_loop(self) -> None:
+        closing = False
         while True:
-            proposal = self._command_queue.get()
+            if self._safety_stop_event.is_set():
+                reason = self._safety_stop_reason or "sensor safety interlock"
+                self._safety_stop_event.clear()
+                self._safety_stop_reason = None
+                try:
+                    self._controller.emergency_stop()
+                except Exception:
+                    logger.exception(
+                        "sensor_interlock_stop_failed",
+                        extra={
+                            "event": "sensor_interlock_stop_failed",
+                            "timestamp": time.time(),
+                            "reason": reason,
+                        },
+                    )
+                continue
+            try:
+                proposal = self._priority_queue.get_nowait()
+                source_queue = self._priority_queue
+            except queue.Empty:
+                try:
+                    proposal = self._command_queue.get(timeout=0.02)
+                    source_queue = self._command_queue
+                except queue.Empty:
+                    if closing and self._priority_queue.empty():
+                        return
+                    continue
             try:
                 if proposal is None:
-                    return
+                    closing = True
+                    if self._priority_queue.empty():
+                        return
+                    continue
                 try:
-                    command = self._controller.validate_json(proposal.payload)
-                    snapshot: TelemetrySnapshot | None = None
-                    if self._telemetry_store is not None:
-                        snapshot, _ = self._telemetry_store.latest(
-                            max_age_seconds=self._telemetry_max_age_seconds
-                        )
-                    if self._safety_policy is not None:
-                        if snapshot is None:
-                            raise TelemetryUnavailableError(
-                                "sensor telemetry is required for this safety policy"
-                            )
-                        self._safety_policy.validate(snapshot)
-                    self._controller.handle_command(command)
-                    proposal.future.set_result(command)
+                    try:
+                        action = parse_action(proposal.payload)
+                    except ValidationError:
+                        command = self._controller.validate_json(proposal.payload)
+                        self._apply_safe_command(command)
+                        proposal.future.set_result(command)
+                        continue
+                    if isinstance(action, ActionSequence):
+                        result = self._execute_sequence(action)
+                        proposal.future.set_result(result)
+                    else:
+                        self._controller.validate_json(proposal.payload)
+                        self._apply_safe_command(action)
+                        proposal.future.set_result(action)
                 except Exception as error:
                     if isinstance(error, (TelemetryUnavailableError, SensorSafetyError)):
                         stop_error = self._request_safety_stop()
+                        self._safety_stop_event.clear()
+                        self._safety_stop_reason = None
                         if stop_error is not None:
                             error = stop_error
                     proposal.future.set_exception(error)
@@ -294,7 +402,170 @@ class ActuatorRuntime:
                         },
                     )
             finally:
-                self._command_queue.task_done()
+                source_queue.task_done()
+
+    def _apply_safe_command(self, command: Command) -> None:
+        if not isinstance(command, Stop) and self._telemetry_store is not None:
+            snapshot, _ = self._telemetry_store.latest(
+                max_age_seconds=self._telemetry_max_age_seconds
+            )
+        else:
+            snapshot = None
+        if not isinstance(command, Stop) and self._safety_policy is not None:
+            if snapshot is None:
+                raise TelemetryUnavailableError(
+                    "sensor telemetry is required for this safety policy"
+                )
+            self._safety_policy.validate(snapshot)
+        logger.info(
+            "sequence_command",
+            extra={
+                "event": "sequence_command",
+                "timestamp": time.time(),
+                "command": command.model_dump(mode="json"),
+            },
+        )
+        self._controller.handle_command(command)
+
+    def _execute_sequence(self, sequence: ActionSequence) -> SequenceResult:
+        cancellation = threading.Event()
+        with self._sequence_lock:
+            self._active_sequence_cancel = cancellation
+            self._active_sequence_name = sequence.name
+        logger.info(
+            "sequence_started",
+            extra={
+                "event": "sequence_started",
+                "timestamp": time.time(),
+                "sequence": sequence.name,
+                "keyframes": len(sequence.keyframes),
+            },
+        )
+        started_at = self._monotonic()
+        previous_frame_at = 0
+        previous_targets: dict[str, Command] = {}
+        try:
+            for frame in sequence.keyframes:
+                frame_at = frame.at_ms / 1000
+                targets = frame_targets(frame)
+                duration = max(0.0, frame_at - previous_frame_at / 1000)
+                for stop in frame_stops(frame):
+                    if not self._wait_until(started_at + frame_at, cancellation):
+                        return self._sequence_cancelled(sequence.name)
+                    self._apply_safe_command(stop)
+                    logger.info(
+                        "sequence_completed",
+                        extra={
+                            "event": "sequence_completed",
+                            "timestamp": time.time(),
+                            "sequence": sequence.name,
+                            "completed": True,
+                        },
+                    )
+                    return SequenceResult(sequence.name, completed=True, interrupted=False)
+
+                transitions = {
+                    kind: (previous_targets[kind], target)
+                    for kind, target in targets.items()
+                    if kind in previous_targets
+                    and type(previous_targets[kind]) is type(target)
+                    and duration > 0
+                }
+                immediate_targets = {
+                    kind: target
+                    for kind, target in targets.items()
+                    if kind not in transitions
+                }
+
+                if transitions:
+                    steps = max(1, math.ceil(duration / self._sequence_tick_seconds))
+                    for step in range(1, steps + 1):
+                        deadline = started_at + previous_frame_at / 1000 + (
+                            duration * step / steps
+                        )
+                        if not self._wait_until(deadline, cancellation):
+                            return self._sequence_cancelled(sequence.name)
+                        for start, target in transitions.values():
+                            interpolated = interpolation_points(
+                                start,
+                                target,
+                                step / steps,
+                                frame.easing,
+                            )
+                            self._apply_safe_command(interpolated)
+
+                for target in immediate_targets.values():
+                    if not self._wait_until(started_at + frame_at, cancellation):
+                        return self._sequence_cancelled(sequence.name)
+                    self._apply_safe_command(target)
+                previous_targets.update(targets)
+                previous_frame_at = frame.at_ms
+
+            logger.info(
+                "sequence_completed",
+                extra={
+                    "event": "sequence_completed",
+                    "timestamp": time.time(),
+                    "sequence": sequence.name,
+                    "completed": True,
+                },
+            )
+            return SequenceResult(sequence.name, completed=True, interrupted=False)
+        finally:
+            with self._sequence_lock:
+                if self._active_sequence_cancel is cancellation:
+                    self._active_sequence_cancel = None
+                    self._active_sequence_name = None
+
+    def _wait_until(self, deadline: float, cancellation: threading.Event) -> bool:
+        remaining = deadline - self._monotonic()
+        return not cancellation.wait(max(0.0, remaining))
+
+    def _sequence_cancelled(self, name: str) -> SequenceResult:
+        logger.info(
+            "sequence_cancelled",
+            extra={
+                "event": "sequence_cancelled",
+                "timestamp": time.time(),
+                "sequence": name,
+            },
+        )
+        return SequenceResult(name, completed=False, interrupted=True)
+
+    def _receive_telemetry(self, payload: bytes) -> None:
+        if self._telemetry_store is None:
+            return
+        try:
+            snapshot = self._telemetry_store.publish_json(payload)
+        except Exception as error:
+            logger.exception(
+                "telemetry_rejected",
+                extra={
+                    "event": "telemetry_rejected",
+                    "timestamp": time.time(),
+                },
+            )
+            if self._safety_policy is not None:
+                self._trigger_sensor_interlock(str(error))
+            return
+        if self._safety_policy is None:
+            return
+        try:
+            self._safety_policy.validate(snapshot)
+        except SensorSafetyError as error:
+            self._trigger_sensor_interlock(str(error))
+        else:
+            with self._sensor_interlock_lock:
+                self._sensor_interlock_active = False
+
+    def _trigger_sensor_interlock(self, reason: str) -> None:
+        with self._sensor_interlock_lock:
+            if self._sensor_interlock_active:
+                return
+            self._sensor_interlock_active = True
+            self._safety_stop_reason = reason
+            self._safety_stop_event.set()
+        self.interrupt_sequence(f"sensor interlock: {reason}")
 
     def _request_safety_stop(self) -> Exception | None:
         try:
