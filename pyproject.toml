@@ -10,14 +10,19 @@ requires-python = ">=3.11"
 dependencies = ["pydantic>=2.7,<3"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["httpx>=0.27,<1", "pytest>=8"]
+dashboard = ["fastapi>=0.110,<1", "ollama>=0.4,<1", "uvicorn>=0.27,<1"]
 serial = ["pyserial>=3.5"]
 
 [project.scripts]
 edge-actuator = "edge_actuator.cli:main"
+edge-actuator-dashboard = "edge_actuator.dashboard:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+edge_actuator = ["static/*.html"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -129,6 +129,9 @@ class ActuatorRuntime:
         self._sensor_interlock_active = False
         self._safety_stop_event = threading.Event()
         self._safety_stop_reason: str | None = None
+        self._emergency_stop_event = threading.Event()
+        self._emergency_stop_lock = threading.Lock()
+        self._emergency_stop_futures: list[Future[ActuatorResult]] = []
         self._running = False
         self._inference_thread = threading.Thread(
             target=self._inference_loop,
@@ -239,6 +242,18 @@ class ActuatorRuntime:
         )
         return True
 
+    def emergency_stop(self) -> Future[ActuatorResult]:
+        """Cancel active motion and request a controller fault/stop on the I/O loop."""
+        future: Future[ActuatorResult] = Future()
+        with self._lifecycle_lock:
+            if not self._running:
+                raise RuntimeError("actuator runtime is not running")
+        with self._emergency_stop_lock:
+            self._emergency_stop_futures.append(future)
+            self._emergency_stop_event.set()
+        self.interrupt_sequence("emergency stop requested")
+        return future
+
     def close(self) -> None:
         """Drain accepted prompts and commands, then stop periodic heartbeats."""
         with self._lifecycle_lock:
@@ -332,6 +347,27 @@ class ActuatorRuntime:
     def _io_loop(self) -> None:
         closing = False
         while True:
+            if self._emergency_stop_event.is_set():
+                self._emergency_stop_event.clear()
+                with self._emergency_stop_lock:
+                    futures = self._emergency_stop_futures
+                    self._emergency_stop_futures = []
+                try:
+                    self._controller.emergency_stop()
+                except Exception as error:
+                    logger.exception(
+                        "emergency_stop_failed",
+                        extra={
+                            "event": "emergency_stop_failed",
+                            "timestamp": time.time(),
+                        },
+                    )
+                    for future in futures:
+                        future.set_exception(error)
+                else:
+                    for future in futures:
+                        future.set_result(Stop(kind="stop"))
+                continue
             if self._safety_stop_event.is_set():
                 reason = self._safety_stop_reason or "sensor safety interlock"
                 self._safety_stop_event.clear()
