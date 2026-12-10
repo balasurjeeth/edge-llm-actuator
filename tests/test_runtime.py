@@ -459,6 +459,38 @@ def test_high_priority_stop_bypasses_telemetry_interlocks() -> None:
     assert controller.state is ControllerState.ARMED
 
 
+def test_emergency_stop_interrupts_sequence_and_faults_controller() -> None:
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: (
+            '{"kind":"sequence","name":"long_move","keyframes":['
+            '{"at_ms":0,"actions":[{"kind":"servo_set","angle_deg":90}]},'
+            '{"at_ms":5000,"actions":[{"kind":"servo_set","angle_deg":150}]}]}'
+        ),
+        sequence_tick_seconds=0.02,
+    )
+    runtime.start()
+    sequence_future = runtime.submit_prompt("Start movement")
+    try:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and not any(
+            isinstance(command, ServoSet) for command in transport.commands
+        ):
+            time.sleep(0.01)
+        assert any(isinstance(command, ServoSet) for command in transport.commands)
+        stop_future = runtime.emergency_stop()
+        assert sequence_future.result(timeout=1).interrupted
+        assert stop_future.result(timeout=1).kind == "stop"
+    finally:
+        runtime.close()
+
+    assert controller.state is ControllerState.FAULT
+    assert transport.commands[-1].kind == "stop"
+
+
 def test_sensor_trigger_interrupts_active_sequence_and_stops() -> None:
     first_motion_sent = threading.Event()
     transport = MockTransport()
