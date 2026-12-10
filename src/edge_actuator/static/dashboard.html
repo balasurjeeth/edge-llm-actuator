@@ -48,7 +48,7 @@
     .eyebrow { color: var(--muted); font-size: 11px; }
     .rig-wrap { min-height: 315px; display: grid; place-items: center; padding: 16px; background: radial-gradient(ellipse at 50% 70%, #1c2838 0, transparent 56%); }
     svg { width: min(100%, 520px); height: 285px; }
-    .rig-grid { stroke: #30363d; stroke-width: 1; stroke-dasharray: 3 7; }
+    .rig-grid { fill: none; stroke: #30363d; stroke-width: 1; stroke-dasharray: 3 7; }
     .servo-arm { stroke: #58a6ff; stroke-width: 13; stroke-linecap: round; filter: drop-shadow(0 0 9px #58a6ff66); transition: transform .18s ease-out; transform-origin: 220px 205px; }
     .servo-joint { fill: #0d1117; stroke: #79c0ff; stroke-width: 6; }
     .servo-end { fill: #58a6ff; stroke: #0d1117; stroke-width: 4; }
@@ -60,6 +60,12 @@
     .position span { display: block; color: var(--muted); font-size: 11px; }
     .position strong { display: block; margin-top: 5px; font-size: 16px; font-variant-numeric: tabular-nums; }
     .controls { padding: 18px; }
+    .prompt-row { margin-bottom: 20px; }
+    .prompt-row textarea {
+      display: block; width: 100%; min-height: 72px; margin-top: 8px; padding: 10px;
+      resize: vertical; color: #e6edf3; border: 1px solid var(--line);
+      border-radius: 8px; background: #0d1117; font: inherit; font-size: 12px;
+    }
     .slider-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
     label { color: var(--muted); font-size: 12px; }
     output { color: var(--blue); font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -146,6 +152,11 @@
       <section class="panel" aria-labelledby="control-title">
         <div class="panel-head"><h2 id="control-title">Actuator control</h2><span class="eyebrow">SERVO · SAFE RANGE 15–165°</span></div>
         <div class="controls">
+          <div class="prompt-row">
+            <label for="prompt-input">Local model prompt</label>
+            <textarea id="prompt-input" maxlength="4000" placeholder="Describe a safe motion or sequence…"></textarea>
+            <button id="prompt-button" class="move" type="button">ASK LOCAL MODEL</button>
+          </div>
           <div class="slider-row"><label for="servo-input">Target angle</label><output id="servo-output" for="servo-input">90°</output></div>
           <input id="servo-input" type="range" min="15" max="165" value="90" aria-label="Servo target angle">
           <div class="range-labels"><span>15°</span><span>90°</span><span>165°</span></div>
@@ -260,6 +271,26 @@
         $("notice").textContent = `Command failed: ${error.message}`;
       }
     }
+    async function sendPrompt() {
+      const prompt = $("prompt-input").value.trim();
+      if (!prompt) {
+        $("notice").textContent = "Enter a prompt first.";
+        return;
+      }
+      $("notice").textContent = "Waiting for the local model and actuator…";
+      try {
+        const response = await fetch("/api/prompt", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({prompt})
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Prompt rejected");
+        $("notice").textContent = "Validated action completed and acknowledged.";
+      } catch (error) {
+        $("notice").textContent = `Prompt failed: ${error.message}`;
+      }
+    }
     async function emergencyStop() {
       $("notice").textContent = "E-STOP requested. Waiting for device response…";
       try {
@@ -275,6 +306,7 @@
       $("servo-output").textContent = `${event.target.value}°`;
     });
     $("move-button").addEventListener("click", sendServo);
+    $("prompt-button").addEventListener("click", sendPrompt);
     $("estop-button").addEventListener("click", emergencyStop);
     function connect() {
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";

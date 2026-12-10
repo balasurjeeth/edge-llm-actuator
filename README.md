@@ -101,6 +101,28 @@ Install the optional serial driver when connecting hardware:
 python -m pip install -e ".[serial]"
 ```
 
+Run the local dashboard in mock mode:
+
+```sh
+python -m pip install -e ".[dashboard]"
+edge-actuator-dashboard --dry-run
+```
+
+Open `http://127.0.0.1:8000`. The dashboard includes an SVG rig preview, bounded servo controls, live command/ACK and latency telemetry, and an E-STOP that faults the controller. Prompt-driven control uses a local Ollama model and structured action schema:
+
+```sh
+edge-actuator-dashboard --dry-run --model your-local-model
+```
+
+For hardware, install both optional extras and specify the serial port:
+
+```sh
+python -m pip install -e ".[dashboard,serial]"
+edge-actuator-dashboard --serial-port COM7 --model your-local-model
+```
+
+The server binds to loopback (`127.0.0.1`) and does not provide authentication; do not expose or proxy it to an untrusted network. The dashboard's SVG is a software preview, not measured physical position or a substitute for an independent hardware E-STOP. Without `--model`, direct servo controls remain available and prompt submissions fail explicitly.
+
 Run a validated command without opening a serial port:
 
 ```sh
