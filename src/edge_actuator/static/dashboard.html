@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Edge Actuator | Live Console</title>
+  <style>
+    :root {
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #e6edf3;
+      background: #0d1117;
+      font-synthesis: none;
+      --panel: #161b22;
+      --line: #30363d;
+      --muted: #8b949e;
+      --green: #3fb950;
+      --blue: #58a6ff;
+      --orange: #d29922;
+      --red: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; max-width: 1240px; margin: auto; padding: 22px 24px;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      display: grid; width: 38px; height: 38px; place-items: center;
+      border: 1px solid #238636; border-radius: 12px; color: var(--green);
+      background: #12251a; font-size: 19px;
+    }
+    h1 { margin: 0; font-size: 17px; letter-spacing: -.02em; }
+    .subtitle { margin-top: 3px; color: var(--muted); font-size: 12px; }
+    .connection { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #6e7681; }
+    .dot.live { background: var(--green); box-shadow: 0 0 12px #3fb95080; }
+    main { max-width: 1240px; margin: auto; padding: 24px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(330px, .85fr); gap: 16px; }
+    .panel {
+      overflow: hidden; border: 1px solid var(--line); border-radius: 12px;
+      background: var(--panel);
+    }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--line); }
+    h2 { margin: 0; font-size: 13px; font-weight: 650; }
+    .eyebrow { color: var(--muted); font-size: 11px; }
+    .rig-wrap { min-height: 315px; display: grid; place-items: center; padding: 16px; background: radial-gradient(ellipse at 50% 70%, #1c2838 0, transparent 56%); }
+    svg { width: min(100%, 520px); height: 285px; }
+    .rig-grid { stroke: #30363d; stroke-width: 1; stroke-dasharray: 3 7; }
+    .servo-arm { stroke: #58a6ff; stroke-width: 13; stroke-linecap: round; filter: drop-shadow(0 0 9px #58a6ff66); transition: transform .18s ease-out; transform-origin: 220px 205px; }
+    .servo-joint { fill: #0d1117; stroke: #79c0ff; stroke-width: 6; }
+    .servo-end { fill: #58a6ff; stroke: #0d1117; stroke-width: 4; }
+    .angle-label { fill: #c9d1d9; font-size: 13px; font-family: inherit; }
+    .rig-label { fill: #8b949e; font-size: 11px; font-family: inherit; }
+    .position-row { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--line); }
+    .position { padding: 13px 16px; border-right: 1px solid var(--line); }
+    .position:last-child { border-right: 0; }
+    .position span { display: block; color: var(--muted); font-size: 11px; }
+    .position strong { display: block; margin-top: 5px; font-size: 16px; font-variant-numeric: tabular-nums; }
+    .controls { padding: 18px; }
+    .slider-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    label { color: var(--muted); font-size: 12px; }
+    output { color: var(--blue); font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    input[type=range] { width: 100%; margin: 17px 0 5px; accent-color: var(--blue); }
+    .range-labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; }
+    button { font: inherit; cursor: pointer; }
+    .move {
+      width: 100%; margin-top: 20px; padding: 10px 14px; color: #c9d1d9;
+      border: 1px solid #388bfd66; border-radius: 8px; background: #1f6feb22;
+      font-size: 12px; font-weight: 650;
+    }
+    .move:hover { background: #1f6feb44; }
+    .estop {
+      width: 100%; min-height: 72px; margin-top: 16px; border: 1px solid #ff7b72;
+      border-radius: 10px; color: white; background: linear-gradient(180deg, #f85149, #b62324);
+      box-shadow: 0 8px 26px #f851492b; font-size: 19px; font-weight: 850;
+      letter-spacing: .12em;
+    }
+    .estop:hover { filter: brightness(1.12); }
+    .estop:active { transform: translateY(1px); }
+    .notice { min-height: 18px; margin-top: 9px; color: var(--muted); font-size: 11px; text-align: center; }
+    .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 16px 18px 12px; }
+    .metric { padding: 13px; border: 1px solid var(--line); border-radius: 9px; background: #0d1117; }
+    .metric span { display: block; color: var(--muted); font-size: 11px; }
+    .metric strong { display: block; margin-top: 7px; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .metric small { margin-left: 3px; color: var(--muted); font-size: 11px; font-weight: 500; }
+    .chart { height: 92px; padding: 0 18px 15px; }
+    .chart svg { width: 100%; height: 100%; }
+    .bar { fill: #58a6ff; opacity: .8; }
+    .bar.ack { fill: #3fb950; }
+    .log-panel { margin-top: 16px; }
+    .log { max-height: 210px; overflow: auto; padding: 6px 18px 12px; }
+    .log-row { display: grid; grid-template-columns: 82px 105px 1fr; gap: 10px; padding: 8px 0; border-bottom: 1px solid #21262d; font: 11px ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .log-row:last-child { border-bottom: 0; }
+    .log-time { color: var(--muted); }
+    .log-event { color: var(--blue); }
+    .log-detail { overflow: hidden; color: #c9d1d9; text-overflow: ellipsis; white-space: nowrap; }
+    .empty { padding: 24px 0; color: var(--muted); font-size: 12px; text-align: center; }
+    .sensor-strip { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 18px 16px; }
+    .sensor { padding: 6px 9px; border: 1px solid var(--line); border-radius: 999px; color: #c9d1d9; font-size: 10px; }
+    @media (max-width: 760px) {
+      header { padding: 16px; } main { padding: 14px; }
+      .grid { grid-template-columns: 1fr; }
+      .rig-wrap { min-height: 265px; }
+      svg { height: 245px; }
+      .log-row { grid-template-columns: 66px 85px 1fr; gap: 6px; font-size: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">⌁</div>
+      <div><h1>Edge Actuator</h1><div class="subtitle">LIVE CONTROL SURFACE · LOCAL ONLY</div></div>
+    </div>
+    <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-label">Connecting</span></div>
+  </header>
+  <main>
+    <div class="grid">
+      <section class="panel" aria-labelledby="rig-title">
+        <div class="panel-head"><h2 id="rig-title">Virtual rig</h2><span class="eyebrow">SIMULATED POSITION</span></div>
+        <div class="rig-wrap">
+          <svg viewBox="0 0 440 280" role="img" aria-label="Live servo position preview">
+            <path class="rig-grid" d="M25 205H415M60 165H380M100 125H340M140 85H300"/>
+            <path class="rig-grid" d="M80 205A140 140 0 0 1 360 205"/>
+            <path class="rig-grid" d="M130 205A90 90 0 0 1 310 205"/>
+            <text class="rig-label" x="48" y="228">15°</text>
+            <text class="rig-label" x="210" y="239">90°</text>
+            <text class="rig-label" x="360" y="228">165°</text>
+            <line id="servo-arm" class="servo-arm" x1="220" y1="205" x2="220" y2="85"/>
+            <circle class="servo-joint" cx="220" cy="205" r="20"/>
+            <circle class="servo-end" cx="220" cy="85" r="12"/>
+            <text id="svg-angle" class="angle-label" x="220" y="48" text-anchor="middle">90°</text>
+          </svg>
+        </div>
+        <div class="position-row">
+          <div class="position"><span>Servo</span><strong id="servo-position">90°</strong></div>
+          <div class="position"><span>Motor</span><strong id="motor-position">0%</strong></div>
+          <div class="position"><span>PWM</span><strong id="pwm-position">0%</strong></div>
+        </div>
+        <div id="sensors" class="sensor-strip" aria-label="Latest sensor telemetry"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="control-title">
+        <div class="panel-head"><h2 id="control-title">Actuator control</h2><span class="eyebrow">SERVO · SAFE RANGE 15–165°</span></div>
+        <div class="controls">
+          <div class="slider-row"><label for="servo-input">Target angle</label><output id="servo-output" for="servo-input">90°</output></div>
+          <input id="servo-input" type="range" min="15" max="165" value="90" aria-label="Servo target angle">
+          <div class="range-labels"><span>15°</span><span>90°</span><span>165°</span></div>
+          <button id="move-button" class="move" type="button">SEND SERVO TARGET</button>
+          <button id="estop-button" class="estop" type="button" aria-label="Emergency stop">■ &nbsp; E-STOP</button>
+          <div id="notice" class="notice" role="status" aria-live="polite">Ready. Hardware state is not verified by this preview.</div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="metrics-title">
+        <div class="panel-head"><h2 id="metrics-title">Control-loop latency</h2><span class="eyebrow">MOST RECENT</span></div>
+        <div class="metrics">
+          <div class="metric"><span>LLM inference</span><strong id="inference-metric">—<small>ms</small></strong></div>
+          <div class="metric"><span>Serial round trip</span><strong id="round-trip-metric">—<small>ms</small></strong></div>
+        </div>
+        <div class="chart"><svg id="latency-chart" viewBox="0 0 480 90" preserveAspectRatio="none" role="img" aria-label="Recent inference and serial latency history"></svg></div>
+      </section>
+    </div>
+
+    <section class="panel log-panel" aria-labelledby="log-title">
+      <div class="panel-head"><h2 id="log-title">Command / ACK stream</h2><span class="eyebrow">LIVE EVENT HISTORY</span></div>
+      <div id="event-log" class="log"><div class="empty">Waiting for actuator events…</div></div>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const history = [];
+    function render(state) {
+      const angle = Number(state.servo_angle_deg ?? 90);
+      $("servo-position").textContent = `${angle}°`;
+      $("svg-angle").textContent = `${angle}°`;
+      $("servo-arm").setAttribute("transform", `rotate(${angle - 90} 220 205)`);
+      $("motor-position").textContent = `${state.motor_speed_pct ?? 0}%`;
+      $("pwm-position").textContent = `${state.pwm_pct ?? 0}%`;
+      $("connection-dot").classList.toggle("live", Boolean(state.connected));
+      $("connection-label").textContent = state.connected ? "Device responsive" : "Awaiting device";
+      $("inference-metric").innerHTML = `${format(state.inference_ms)}<small>ms</small>`;
+      $("round-trip-metric").innerHTML = `${format(state.serial_round_trip_ms)}<small>ms</small>`;
+      const telemetry = state.telemetry || {};
+      $("sensors").replaceChildren(...Object.entries(telemetry).map(([name, value]) => {
+        const chip = document.createElement("span");
+        chip.className = "sensor";
+        chip.textContent = `${name.replaceAll("_", " ")}: ${value}`;
+        return chip;
+      }));
+      renderLog(state.events || []);
+      updateChart(state);
+    }
+    function format(value) {
+      return typeof value === "number" ? value.toFixed(1) : "—";
+    }
+    function renderLog(events) {
+      const log = $("event-log");
+      if (!events.length) {
+        log.innerHTML = '<div class="empty">Waiting for actuator events…</div>';
+        return;
+      }
+      log.replaceChildren(...[...events].reverse().map((entry) => {
+        const row = document.createElement("div");
+        row.className = "log-row";
+        const timestamp = new Date((entry.timestamp || Date.now() / 1000) * 1000);
+        const detail = entry.command ? JSON.stringify(entry.command)
+          : entry.error_code !== undefined ? `error ${entry.error_code}`
+          : entry.round_trip_ms !== undefined ? `${format(entry.round_trip_ms)} ms`
+          : entry.inference_ms !== undefined ? `${format(entry.inference_ms)} ms`
+          : entry.sequence ? `sequence ${entry.sequence}` : "";
+        for (const [className, text] of [
+          ["log-time", timestamp.toLocaleTimeString()],
+          ["log-event", String(entry.event || "event").replaceAll("_", " ")],
+          ["log-detail", detail]
+        ]) {
+          const cell = document.createElement("span");
+          cell.className = className;
+          cell.textContent = text;
+          row.append(cell);
+        }
+        return row;
+      }));
+    }
+    function updateChart(state) {
+      const sample = `${state.inference_ms ?? 0}:${state.serial_round_trip_ms ?? 0}`;
+      if (history.at(-1) !== sample) history.push(sample);
+      if (history.length > 32) history.shift();
+      const values = history.map((item) => item.split(":").map(Number));
+      const max = Math.max(1, ...values.flat());
+      const width = 480 / Math.max(1, values.length);
+      $("latency-chart").replaceChildren(...values.flatMap(([inference, ack], index) => {
+        const x = index * width + 2;
+        const scale = 72 / max;
+        const a = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        a.setAttribute("class", "bar"); a.setAttribute("x", x); a.setAttribute("width", width * .38);
+        a.setAttribute("y", 84 - inference * scale); a.setAttribute("height", Math.max(1, inference * scale));
+        const b = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        b.setAttribute("class", "bar ack"); b.setAttribute("x", x + width * .42); b.setAttribute("width", width * .38);
+        b.setAttribute("y", 84 - ack * scale); b.setAttribute("height", Math.max(1, ack * scale));
+        return [a, b];
+      }));
+    }
+    async function sendServo() {
+      const angle = Number($("servo-input").value);
+      $("notice").textContent = "Command sent; waiting for ACK…";
+      try {
+        const response = await fetch("/api/servo", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({angle_deg: angle})
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Command rejected");
+        $("notice").textContent = `ACK received for ${angle}°.`;
+      } catch (error) {
+        $("notice").textContent = `Command failed: ${error.message}`;
+      }
+    }
+    async function emergencyStop() {
+      $("notice").textContent = "E-STOP requested. Waiting for device response…";
+      try {
+        const response = await fetch("/api/estop", {method: "POST"});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Stop request failed");
+        $("notice").textContent = "E-STOP acknowledged. Controller is faulted.";
+      } catch (error) {
+        $("notice").textContent = `E-STOP could not be confirmed: ${error.message}`;
+      }
+    }
+    $("servo-input").addEventListener("input", (event) => {
+      $("servo-output").textContent = `${event.target.value}°`;
+    });
+    $("move-button").addEventListener("click", sendServo);
+    $("estop-button").addEventListener("click", emergencyStop);
+    function connect() {
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${protocol}//${location.host}/ws`);
+      ws.onmessage = (event) => {
+        try { render(JSON.parse(event.data)); } catch (_) { /* Ignore malformed dashboard updates. */ }
+      };
+      ws.onclose = () => {
+        $("connection-label").textContent = "Reconnecting";
+        $("connection-dot").classList.remove("live");
+        setTimeout(connect, 1200);
+      };
+    }
+    fetch("/api/state").then((response) => response.json()).then(render).catch(() => {});
+    connect();
+  </script>
+</body>
+</html>
