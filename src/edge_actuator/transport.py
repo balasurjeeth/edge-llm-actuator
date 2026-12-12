@@ -1,5 +1,6 @@
 """Framed, acknowledged host-to-actuator transport."""
 
+import base64
 import logging
 import socket
 import threading
@@ -212,10 +213,10 @@ class ReliableActuator(BaseActuatorTransport):
             self.stop()
             return
         command_id, payload = _encode_command(command)
-        self._transact(command_id, payload)
+        self._transact(command_id, payload, command=command.model_dump(mode="json"))
 
     def stop(self) -> None:
-        self._transact(STOP, b"")
+        self._transact(STOP, b"", command={"kind": "stop"})
 
     def heartbeat(self) -> None:
         """Send one heartbeat to reset the device-side watchdog."""
@@ -266,7 +267,13 @@ class ReliableActuator(BaseActuatorTransport):
             if self._heartbeat_stop.wait(interval_seconds):
                 break
 
-    def _transact(self, command_id: int, payload: bytes) -> None:
+    def _transact(
+        self,
+        command_id: int,
+        payload: bytes,
+        *,
+        command: dict[str, object] | None = None,
+    ) -> None:
         with self._lock:
             sequence = self._sequence
             self._sequence = (self._sequence + 1) & 0xFFFF
@@ -290,6 +297,7 @@ class ReliableActuator(BaseActuatorTransport):
                                 self._monotonic() - attempt_started
                             )
                             * 1000,
+                            **({"command": command} if command is not None else {}),
                         },
                     )
                     return
@@ -385,6 +393,9 @@ class ReliableActuator(BaseActuatorTransport):
                                 "event": "sensor_telemetry_received",
                                 "timestamp": time.time(),
                                 "sequence": frame.sequence,
+                                "raw_frame_b64": base64.b64encode(
+                                    frame.payload
+                                ).decode("ascii"),
                             },
                         )
                     except Exception:

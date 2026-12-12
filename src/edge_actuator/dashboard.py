@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .dashboard_state import DashboardLogHandler, DashboardState
 from .models import ServoSet
 from .runtime import ActuatorRuntime, SequenceResult
+from .trace import attach_trace_recorder, detach_trace_recorder
 
 _DASHBOARD_HTML = Path(__file__).parent / "static" / "dashboard.html"
 
@@ -135,6 +136,10 @@ def main() -> None:
     )
     parser.add_argument("--baudrate", type=int, default=115200)
     parser.add_argument(
+        "--trace",
+        help="append prompts, model output, telemetry, commands, and ACKs to JSONL",
+    )
+    parser.add_argument(
         "--model",
         help="optional Ollama model name for prompt-driven dashboard control",
     )
@@ -161,39 +166,47 @@ def main() -> None:
         if args.dry_run
         else SerialTransport(args.serial_port, baudrate=args.baudrate)
     )
-    controller = Controller(transport)
-    controller.arm()
-
-    def propose_command(prompt: str) -> str:
-        if not args.model:
-            raise RuntimeError(
-                "prompt control requires --model; direct servo controls work without an LLM"
-            )
-        try:
-            import ollama
-        except ImportError as error:
-            raise RuntimeError(
-                "prompt control requires Ollama; install edge-llm-actuator[dashboard]"
-            ) from error
-        response = ollama.chat(
-            model=args.model,
-            messages=[{"role": "user", "content": prompt}],
-            format=action_json_schema(),
-        )
-        return response.message.content
-
-    runtime = ActuatorRuntime(
-        controller,
-        propose_command,
-        heartbeat_sender=transport,
-    )
-    runtime.start()
-    app = create_app(runtime)
+    trace_logger = None
+    trace_recorder = None
+    runtime = None
     try:
+        if args.trace:
+            trace_logger, trace_recorder = attach_trace_recorder(args.trace)
+        controller = Controller(transport)
+        controller.arm()
+
+        def propose_command(prompt: str) -> str:
+            if not args.model:
+                raise RuntimeError(
+                    "prompt control requires --model; direct servo controls work without an LLM"
+                )
+            try:
+                import ollama
+            except ImportError as error:
+                raise RuntimeError(
+                    "prompt control requires Ollama; install edge-llm-actuator[dashboard]"
+                ) from error
+            response = ollama.chat(
+                model=args.model,
+                messages=[{"role": "user", "content": prompt}],
+                format=action_json_schema(),
+            )
+            return response.message.content
+
+        runtime = ActuatorRuntime(
+            controller,
+            propose_command,
+            heartbeat_sender=transport,
+        )
+        runtime.start()
+        app = create_app(runtime)
         uvicorn.run(app, host="127.0.0.1", port=args.port)
     finally:
-        runtime.close()
+        if runtime is not None:
+            runtime.close()
         transport.close()
+        if trace_logger is not None and trace_recorder is not None:
+            detach_trace_recorder(trace_logger, trace_recorder)
 
 
 if __name__ == "__main__":

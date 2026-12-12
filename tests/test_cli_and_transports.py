@@ -1,4 +1,5 @@
 import logging
+import json
 import sys
 import types
 
@@ -83,6 +84,29 @@ def test_dry_run_cli_fails_closed_on_malformed_json(caplog, capsys) -> None:
     assert result == 2
     assert "Command failed safely" in caplog.text
     assert capsys.readouterr().out == ""
+
+
+def test_dry_run_cli_records_validated_command_and_ack(tmp_path, capsys) -> None:
+    trace_path = tmp_path / "session.jsonl"
+
+    result = main(
+        [
+            "--dry-run",
+            "--trace",
+            str(trace_path),
+            "--command",
+            '{"kind":"servo_set","angle_deg":90}',
+        ]
+    )
+
+    entries = [
+        json.loads(line)
+        for line in trace_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert result == 0
+    assert any(entry["event"] == "command_validated" for entry in entries)
+    assert any(entry["event"] == "mock_actuator_ack" for entry in entries)
+    assert capsys.readouterr().out
 
 
 def test_mock_transport_ack_timeout_is_reported() -> None:

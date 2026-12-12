@@ -131,6 +131,36 @@ python -m edge_actuator --dry-run --command '{"kind":"servo_set","angle_deg":180
 
 The mock acknowledges the clamped command and logs it; it does not emulate physical motion. For a serial device, pass `--port COM7` (or the platform's device path) and install the serial extra. A malformed command is rejected, the controller sends a stop and enters its fault state, and the CLI exits non-zero. It does not silently re-arm after invalid input.
 
+## Flight recording and replay
+
+Record a command run as JSONL with `--trace`:
+
+```sh
+edge-actuator --dry-run --trace session.jsonl --command '{"kind":"servo_set","angle_deg":120}'
+```
+
+The local dashboard accepts the same option and records prompts, raw model output, validated/interpolated commands, raw sensor frames, and transport acknowledgements:
+
+```sh
+edge-actuator-dashboard --dry-run --model your-local-model --trace session.jsonl
+```
+
+Replay sends only commands that have a matching successful ACK in the trace. It preserves the relative spacing between acknowledged commands; use `--speed` to change playback speed. Replay defaults to `MockTransport`; it first validates the complete trace and every command against the normal command schema:
+
+```sh
+edge-actuator replay --trace session.jsonl
+edge-actuator replay --trace session.jsonl --dry-run
+edge-actuator replay --trace session.jsonl --dry-run --speed 2
+```
+
+Physical replay requires an explicit serial port and will move connected hardware:
+
+```sh
+edge-actuator replay --trace session.jsonl --port COM7
+```
+
+Trace files contain prompts and raw model responses, which may include sensitive content. Keep them local, restrict access, and delete them when no longer needed. Replay does not rerun inference; it re-applies the recorded ACK-confirmed commands through the same validated controller. Always test with `--dry-run` first and keep physical emergency stops available.
+
 For macro-capable model output, pass `action_json_schema()` as the structured-output schema. A sequence starts at time zero, uses increasing `at_ms` values, and can target each supported actuator type once per keyframe:
 
 ```json
