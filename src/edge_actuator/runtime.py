@@ -314,6 +314,7 @@ class ActuatorRuntime:
                                 if self._telemetry_store is not None
                                 else None
                             ),
+                            "raw_output": payload,
                             "inference_ms": inference_ms,
                         },
                     )

@@ -1,5 +1,6 @@
 """Framed, acknowledged host-to-actuator transport."""
 
+import base64
 import logging
 import socket
 import threading
@@ -385,6 +386,9 @@ class ReliableActuator(BaseActuatorTransport):
                                 "event": "sensor_telemetry_received",
                                 "timestamp": time.time(),
                                 "sequence": frame.sequence,
+                                "raw_frame_b64": base64.b64encode(
+                                    frame.payload
+                                ).decode("ascii"),
                             },
                         )
                     except Exception:

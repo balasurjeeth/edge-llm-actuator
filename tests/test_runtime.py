@@ -130,6 +130,9 @@ def test_runtime_logs_prompt_validation_and_ack_timings(caplog) -> None:
     assert records["prompt_queued"].prompt == "Move to midpoint"
     assert records["prompt_queued"].timestamp > 0
     assert records["inference_completed"].inference_ms >= 0
+    assert records["inference_completed"].raw_output == (
+        '{"kind":"servo_set","angle_deg":90}'
+    )
     assert records["command_validated"].parse_ms >= 0
     assert records["actuator_ack"].round_trip_ms >= 0
     assert records["actuator_ack"].timestamp > 0
