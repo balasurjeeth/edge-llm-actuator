@@ -36,7 +36,9 @@ def load_replay_commands(path: str | Path) -> list[ReplayCommand]:
                 entry = json.loads(line, object_pairs_hook=_unique_json_object)
                 if not isinstance(entry, dict):
                     raise ValueError("trace entry must be an object")
-                if entry.get("trace_version") != 1:
+                if type(entry.get("trace_version")) is not int or entry.get(
+                    "trace_version"
+                ) != 1:
                     raise ValueError("unsupported trace version")
                 timestamp = entry.get("timestamp")
                 if (

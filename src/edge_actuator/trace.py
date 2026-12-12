@@ -60,7 +60,7 @@ class JsonlTraceRecorder(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         event = getattr(record, "event", None)
-        if event not in _TRACE_EVENTS:
+        if not isinstance(event, str) or event not in _TRACE_EVENTS:
             return
         entry: dict[str, Any] = {
             "trace_version": 1,

@@ -37,12 +37,31 @@ def test_replay_cli_plays_acknowledged_mock_trace(tmp_path, capsys):
         encoding="utf-8",
     )
 
-    result = main(
-        ["replay", "--trace", str(trace), "--dry-run", "--speed", "1000"]
-    )
+    result = main(["replay", "--trace", str(trace), "--speed", "1000"])
 
     assert result == 0
     assert "Replayed 1 acknowledged commands" in capsys.readouterr().out
+
+
+def test_recorded_dry_run_trace_can_be_replayed_end_to_end(tmp_path, capsys):
+    trace = tmp_path / "roundtrip.jsonl"
+
+    record_result = main(
+        [
+            "--dry-run",
+            "--trace",
+            str(trace),
+            "--command",
+            '{"kind":"servo_set","angle_deg":95}',
+        ]
+    )
+    replay_result = main(
+        ["replay", "--trace", str(trace), "--dry-run", "--speed", "1000"]
+    )
+
+    assert record_result == 0
+    assert replay_result == 0
+    assert "Replayed 2 acknowledged commands" in capsys.readouterr().out
 
 
 def test_replay_uses_recorded_timing_and_only_acknowledged_commands(tmp_path):
@@ -81,10 +100,19 @@ def test_replay_uses_recorded_timing_and_only_acknowledged_commands(tmp_path):
 def test_invalid_trace_fails_before_transport_is_touched(tmp_path):
     trace = tmp_path / "invalid.jsonl"
     trace.write_text(
-        _trace_line(
-            "mock_actuator_ack",
-            1.0,
-            command={"kind": "servo_set", "angle_deg": 180},
+        "\n".join(
+            [
+                _trace_line(
+                    "mock_actuator_ack",
+                    1.0,
+                    command={"kind": "servo_set", "angle_deg": 90},
+                ),
+                _trace_line(
+                    "mock_actuator_ack",
+                    2.0,
+                    command={"kind": "servo_set", "angle_deg": 180},
+                ),
+            ]
         ),
         encoding="utf-8",
     )

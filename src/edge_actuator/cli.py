@@ -36,13 +36,12 @@ def _parser() -> argparse.ArgumentParser:
         help="replay acknowledged commands from a JSONL flight-recorder trace",
     )
     replay_parser.add_argument("--trace", required=True, help="JSONL trace path")
-    transport_group = replay_parser.add_mutually_exclusive_group(required=True)
-    transport_group.add_argument(
+    replay_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="replay only through MockTransport",
+        help="explicitly select MockTransport (the default when --port is omitted)",
     )
-    transport_group.add_argument("--port", help="serial device path for physical replay")
+    replay_parser.add_argument("--port", help="serial device path for physical replay")
     replay_parser.add_argument("--baudrate", type=int, default=115200)
     replay_parser.add_argument(
         "--speed",
@@ -72,16 +71,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError) as error:
             logging.getLogger(__name__).error("Trace rejected: %s", error)
             return 2
+        if args.dry_run and args.port:
+            parser.error("--port cannot be combined with --dry-run")
         if args.speed <= 0:
             parser.error("--speed must be greater than zero")
+        dry_run = not args.port
         transport = (
             MockTransport()
-            if args.dry_run
+            if dry_run
             else SerialTransport(args.port, baudrate=args.baudrate)
         )
         try:
             count = replay_commands(commands, transport, speed=args.speed)
-            print(f"Replayed {count} acknowledged commands (dry-run={args.dry_run}).")
+            print(f"Replayed {count} acknowledged commands (dry-run={dry_run}).")
             return 0
         except (RuntimeError, OSError, TimeoutError, ValueError) as error:
             logging.getLogger(__name__).error("Replay failed safely: %s", error)
