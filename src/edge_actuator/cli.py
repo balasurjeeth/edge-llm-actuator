@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pydantic import ValidationError
 
 from .controller import Controller
+from .trace import attach_trace_recorder, detach_trace_recorder
 from .transport import BaseActuatorTransport, MockTransport, SerialTransport
 
 
@@ -25,6 +26,10 @@ def _parser() -> argparse.ArgumentParser:
         help="serial device path (required unless --dry-run is selected)",
     )
     parser.add_argument("--baudrate", type=int, default=115200)
+    parser.add_argument(
+        "--trace",
+        help="append structured runtime events to this JSONL flight-recorder file",
+    )
     parser.add_argument(
         "--command",
         help="JSON command; if omitted, read one JSON line from stdin",
@@ -55,7 +60,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("provide a JSON command with --command or stdin")
 
     controller = Controller(transport)
+    trace_logger = None
+    trace_recorder = None
     try:
+        if args.trace:
+            trace_logger, trace_recorder = attach_trace_recorder(args.trace)
         transport.start_heartbeat(interval_seconds=0.5)
         controller.arm()
         command = controller.handle_json(payload)
@@ -66,6 +75,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     finally:
         transport.close()
+        if trace_logger is not None and trace_recorder is not None:
+            detach_trace_recorder(trace_logger, trace_recorder)
 
 
 if __name__ == "__main__":

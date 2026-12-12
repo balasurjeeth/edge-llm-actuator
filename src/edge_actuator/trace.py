@@ -3,7 +3,6 @@
 import json
 import logging
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +56,7 @@ class JsonlTraceRecorder(logging.Handler):
         self.path = Path(path)
         self._file = self.path.open("a", encoding="utf-8", newline="\n")
         self._lock = threading.Lock()
+        self.previous_logger_level: int | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         event = getattr(record, "event", None)
@@ -91,6 +91,8 @@ def attach_trace_recorder(path: str | Path) -> tuple[logging.Logger, JsonlTraceR
     """Attach a recorder to package events and return it for deterministic cleanup."""
     logger = logging.getLogger("edge_actuator")
     recorder = JsonlTraceRecorder(path)
+    recorder.previous_logger_level = logger.level
+    logger.setLevel(min(logger.level or logging.WARNING, logging.INFO))
     logger.addHandler(recorder)
     return logger, recorder
 
@@ -100,4 +102,6 @@ def detach_trace_recorder(
     recorder: JsonlTraceRecorder,
 ) -> None:
     logger.removeHandler(recorder)
+    if recorder.previous_logger_level is not None:
+        logger.setLevel(recorder.previous_logger_level)
     recorder.close()
