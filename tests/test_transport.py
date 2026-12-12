@@ -87,6 +87,24 @@ def test_reliable_actuator_handles_partial_reads_and_writes() -> None:
     assert stream.timeout == 0.25
 
 
+def test_reliable_ack_record_contains_the_acknowledged_command(caplog) -> None:
+    caplog.set_level("INFO")
+    stream = FakeStream(on_packet=respond)
+    actuator = ReliableActuator(lambda: stream)
+
+    actuator.apply(ServoSet(kind="servo_set", angle_deg=90))
+
+    acknowledgements = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "actuator_ack"
+    ]
+    assert acknowledgements[0].command == {
+        "kind": "servo_set",
+        "angle_deg": 90,
+    }
+
+
 def test_corrupt_response_is_discarded_before_valid_ack() -> None:
     def send_corrupt_then_valid(stream: FakeStream, packet: bytes) -> None:
         command = decode_frame(packet)
