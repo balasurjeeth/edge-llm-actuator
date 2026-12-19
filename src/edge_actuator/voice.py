@@ -2,8 +2,12 @@
 
 import json
 import logging
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Protocol
+
+from .models import MotorSet, PwmSet, ServoSet, Stop, is_emergency_stop
+from .runtime import ActuatorResult, SequenceResult
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +18,12 @@ class SpeechRecognizer(Protocol):
 
 class SpeechSynthesizer(Protocol):
     def speak(self, text: str) -> None: ...
+
+
+class VoiceRuntime(Protocol):
+    def submit_prompt(self, text: str) -> Future[ActuatorResult]: ...
+
+    def emergency_stop(self) -> Future[ActuatorResult]: ...
 
 
 class VoskPushToTalkRecognizer:
@@ -103,3 +113,75 @@ class VoskPushToTalkRecognizer:
             },
         )
         return transcript.strip()
+
+
+class Pyttsx3Synthesizer:
+    """Speak short status messages through the locally installed speech engine."""
+
+    def __init__(self, *, pyttsx3_module: Any | None = None) -> None:
+        if pyttsx3_module is None:
+            try:
+                import pyttsx3
+            except ImportError as error:
+                raise RuntimeError(
+                    "offline speech output requires the voice extra "
+                    "(pip install edge-llm-actuator[voice])"
+                ) from error
+            pyttsx3_module = pyttsx3
+        self._engine = pyttsx3_module.init()
+
+    def speak(self, text: str) -> None:
+        if not text.strip():
+            return
+        self._engine.say(text)
+        self._engine.runAndWait()
+
+
+def spoken_result(result: ActuatorResult) -> str:
+    """Create bounded, deterministic speech from the validated actuator result."""
+    if isinstance(result, ServoSet):
+        return f"Servo set to {result.angle_deg} degrees."
+    if isinstance(result, MotorSet):
+        direction = "reverse" if result.speed_pct < 0 else "forward"
+        return f"Motor set to {abs(result.speed_pct)} percent {direction}."
+    if isinstance(result, PwmSet):
+        return f"PWM set to {result.pwm_pct} percent."
+    if isinstance(result, Stop):
+        return "Emergency stop acknowledged."
+    if isinstance(result, SequenceResult):
+        return (
+            "Motion sequence completed."
+            if result.completed
+            else "Motion sequence interrupted."
+        )
+    raise TypeError(f"unsupported voice result type: {type(result).__name__}")
+
+
+def process_voice_once(
+    recognizer: SpeechRecognizer,
+    synthesizer: SpeechSynthesizer,
+    runtime: VoiceRuntime,
+) -> ActuatorResult | None:
+    """Transcribe and submit one utterance, bypassing inference for E-STOP phrases."""
+    transcript = recognizer.listen_once()
+    if not transcript:
+        synthesizer.speak("I did not hear a command.")
+        return None
+    logger.info(
+        "voice_prompt_received",
+        extra={
+            "event": "voice_prompt_received",
+            "transcript_length": len(transcript),
+        },
+    )
+    try:
+        if is_emergency_stop(transcript):
+            result = runtime.emergency_stop().result()
+        else:
+            result = runtime.submit_prompt(transcript).result()
+    except Exception:
+        logger.exception("Voice command failed")
+        synthesizer.speak("Command failed. Check the local log.")
+        raise
+    synthesizer.speak(spoken_result(result))
+    return result
