@@ -90,6 +90,7 @@ class ActuatorRuntime:
         telemetry_source: TelemetrySource | None = None,
         telemetry_max_age_seconds: float = 2.5,
         safety_policy: SensorSafetyPolicy | None = None,
+        thinking_state_callback: Callable[[bool], None] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         perf_counter: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -119,6 +120,7 @@ class ActuatorRuntime:
         self._telemetry_source = telemetry_source
         self._telemetry_max_age_seconds = telemetry_max_age_seconds
         self._safety_policy = safety_policy
+        self._thinking_state_callback = thinking_state_callback
         self._monotonic = monotonic
         self._perf_counter = perf_counter
         self._lifecycle_lock = threading.Lock()
@@ -287,21 +289,25 @@ class ActuatorRuntime:
                     continue
                 inference_started = self._perf_counter()
                 try:
-                    logger.info(
-                        "inference_started",
-                        extra={
-                            "event": "inference_started",
-                            "timestamp": time.time(),
-                            "prompt": prompt.text,
-                        },
-                    )
-                    inference_prompt = prompt.text
-                    if self._telemetry_store is not None:
-                        inference_prompt = self._telemetry_store.prompt_context(
-                            prompt.text,
-                            max_age_seconds=self._telemetry_max_age_seconds,
+                    self._set_thinking_state(True)
+                    try:
+                        logger.info(
+                            "inference_started",
+                            extra={
+                                "event": "inference_started",
+                                "timestamp": time.time(),
+                                "prompt": prompt.text,
+                            },
                         )
-                    payload = self._propose_command(inference_prompt)
+                        inference_prompt = prompt.text
+                        if self._telemetry_store is not None:
+                            inference_prompt = self._telemetry_store.prompt_context(
+                                prompt.text,
+                                max_age_seconds=self._telemetry_max_age_seconds,
+                            )
+                        payload = self._propose_command(inference_prompt)
+                    finally:
+                        self._set_thinking_state(False)
                     inference_ms = (self._perf_counter() - inference_started) * 1000
                     logger.info(
                         "inference_completed",
@@ -344,6 +350,21 @@ class ActuatorRuntime:
                     )
             finally:
                 self._prompt_queue.task_done()
+
+    def _set_thinking_state(self, thinking: bool) -> None:
+        if self._thinking_state_callback is None:
+            return
+        try:
+            self._thinking_state_callback(thinking)
+        except Exception:
+            logger.exception(
+                "Thinking-state callback failed",
+                extra={
+                    "event": "thinking_state_callback_failed",
+                    "timestamp": time.time(),
+                    "thinking": thinking,
+                },
+            )
 
     def _io_loop(self) -> None:
         closing = False
