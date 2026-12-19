@@ -18,7 +18,7 @@ from edge_actuator import (
     encode_frame,
     parse_command,
 )
-from edge_actuator.cli import main
+from edge_actuator.cli import _parser, main
 
 
 class FakeSerial:
@@ -107,6 +107,42 @@ def test_dry_run_cli_records_validated_command_and_ack(tmp_path, capsys) -> None
     assert any(entry["event"] == "command_validated" for entry in entries)
     assert any(entry["event"] == "mock_actuator_ack" for entry in entries)
     assert capsys.readouterr().out
+
+
+def test_voice_cli_defaults_to_dry_run_and_local_resources():
+    args = _parser().parse_args(
+        [
+            "voice",
+            "--model",
+            "llama3.2:1b",
+            "--vosk-model",
+            "models/vosk-en",
+        ]
+    )
+
+    assert args.subcommand == "voice"
+    assert args.model == "llama3.2:1b"
+    assert args.ollama_url == "http://127.0.0.1:11434"
+    assert args.port is None
+    assert args.sample_rate == 16000
+
+
+def test_voice_cli_rejects_non_local_ollama_endpoint(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                "voice",
+                "--model",
+                "llama3.2:1b",
+                "--vosk-model",
+                "models/vosk-en",
+                "--ollama-url",
+                "https://example.com",
+            ]
+        )
+
+    assert error.value.code == 2
+    assert "loopback URL" in capsys.readouterr().err
 
 
 def test_mock_transport_ack_timeout_is_reported() -> None:
