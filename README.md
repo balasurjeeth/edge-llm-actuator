@@ -123,6 +123,38 @@ edge-actuator-dashboard --serial-port COM7 --model your-local-model
 
 The server binds to loopback (`127.0.0.1`) and does not provide authentication; do not expose or proxy it to an untrusted network. The dashboard's SVG is a software preview, not measured physical position or a substitute for an independent hardware E-STOP. Without `--model`, direct servo controls remain available and prompt submissions fail explicitly.
 
+## Offline voice control and thinking cues
+
+The optional voice mode uses Vosk with an explicitly supplied local model directory for push-to-talk speech recognition, the local Ollama server for structured command proposals, and `pyttsx3` with the operating system's local speech engine for spoken status. It does not use a hosted STT, LLM, or TTS service. Stage the voice dependency wheels, Vosk model directory, and Ollama model onto the air-gapped machine before running:
+
+```sh
+python -m pip install -e ".[voice]"
+edge-actuator voice --model llama3.2:1b --vosk-model models/vosk-model-small-en-us-0.15
+```
+
+Dry-run is the default. For physical control, explicitly provide a serial port; E-STOP phrases recognized in speech use the runtime's fast stop path and bypass inference:
+
+```sh
+edge-actuator voice --model llama3.2:1b --vosk-model models/vosk-model-small-en-us-0.15 --port COM7
+```
+
+Press Enter to start and again to stop each recording. The input device and sample rate can be selected with `--input-device` and `--sample-rate`. TTS speaks deterministic status derived from the validated actuator result, not raw model output.
+
+`ActuatorRuntime` accepts a non-blocking `thinking_state_callback(active: bool)` that is called immediately before inference and cleared when inference ends. The dashboard also displays a thinking indicator. Wire the callback to an appropriately isolated, dedicated indicator on the actual board; no LED pin or output is assumed by this library:
+
+```python
+def set_thinking_indicator(active: bool) -> None:
+    indicator_driver.set_state(active)  # Board-specific and non-blocking.
+
+runtime = ActuatorRuntime(
+    controller,
+    propose_command,
+    thinking_state_callback=set_thinking_indicator,
+)
+```
+
+Keep the indicator electrically separate from safety-critical actuator controls and validate its behavior on the bench. Callback failures are logged and do not prevent inference from proceeding.
+
 Run a validated command without opening a serial port:
 
 ```sh

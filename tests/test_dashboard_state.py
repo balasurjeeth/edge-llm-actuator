@@ -5,6 +5,7 @@ from edge_actuator.dashboard_state import DashboardLogHandler, DashboardState
 
 def test_dashboard_state_tracks_rig_metrics_and_bounded_event_history() -> None:
     state = DashboardState(history_size=2)
+    state.record("inference_started", timestamp=99.0)
     state.record(
         "command_validated",
         timestamp=100.0,
@@ -19,10 +20,21 @@ def test_dashboard_state_tracks_rig_metrics_and_bounded_event_history() -> None:
     assert snapshot["inference_ms"] == 350.5
     assert snapshot["serial_round_trip_ms"] == 14.2
     assert snapshot["connected"] is True
+    assert snapshot["thinking"] is False
     assert [event["event"] for event in snapshot["events"]] == [
         "inference_completed",
         "actuator_ack",
     ]
+
+
+def test_dashboard_state_marks_inference_thinking_until_completion() -> None:
+    state = DashboardState()
+
+    state.record("inference_started", timestamp=10.0)
+    assert state.snapshot()["thinking"] is True
+
+    state.record("inference_failed", timestamp=11.0)
+    assert state.snapshot()["thinking"] is False
 
 
 def test_dashboard_log_handler_ignores_non_structured_and_private_prompt_data() -> None:
