@@ -37,6 +37,14 @@
     .connection { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: #6e7681; }
     .dot.live { background: var(--green); box-shadow: 0 0 12px #3fb95080; }
+    .thinking-state {
+      padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px;
+      color: var(--muted); font-size: 10px; letter-spacing: .08em;
+    }
+    .thinking-state.active {
+      border-color: #d2992280; color: #e3b341; background: #d2992218;
+      box-shadow: 0 0 12px #d2992222;
+    }
     main { max-width: 1240px; margin: auto; padding: 24px; }
     .grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(330px, .85fr); gap: 16px; }
     .panel {
@@ -121,7 +129,10 @@
       <div class="brand-mark" aria-hidden="true">⌁</div>
       <div><h1>Edge Actuator</h1><div class="subtitle">LIVE CONTROL SURFACE · LOCAL ONLY</div></div>
     </div>
-    <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-label">Connecting</span></div>
+    <div class="connection">
+      <span id="thinking-state" class="thinking-state">READY</span>
+      <span id="connection-dot" class="dot"></span><span id="connection-label">Connecting</span>
+    </div>
   </header>
   <main>
     <div class="grid">
@@ -193,6 +204,8 @@
       $("pwm-position").textContent = `${state.pwm_pct ?? 0}%`;
       $("connection-dot").classList.toggle("live", Boolean(state.connected));
       $("connection-label").textContent = state.connected ? "Device responsive" : "Awaiting device";
+      $("thinking-state").classList.toggle("active", Boolean(state.thinking));
+      $("thinking-state").textContent = state.thinking ? "THINKING" : "READY";
       $("inference-metric").innerHTML = `${format(state.inference_ms)}<small>ms</small>`;
       $("round-trip-metric").innerHTML = `${format(state.serial_round_trip_ms)}<small>ms</small>`;
       const telemetry = state.telemetry || {};

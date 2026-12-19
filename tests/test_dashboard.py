@@ -28,7 +28,9 @@ def dashboard():
 def test_dashboard_serves_preview_and_validates_servo_range(dashboard):
     client, _ = dashboard
 
-    assert client.get("/").status_code == 200
+    page = client.get("/")
+    assert page.status_code == 200
+    assert 'id="thinking-state"' in page.text
     assert client.get("/api/state").json()["servo_angle_deg"] == 90
     assert client.post("/api/servo", json={"angle_deg": 166}).status_code == 422
 

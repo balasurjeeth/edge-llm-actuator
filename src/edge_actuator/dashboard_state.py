@@ -35,6 +35,7 @@ class DashboardState:
         self._events: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._state: dict[str, Any] = {
             "connected": False,
+            "thinking": False,
             "servo_angle_deg": 90,
             "motor_speed_pct": 0,
             "pwm_pct": 0,
@@ -68,15 +69,20 @@ class DashboardState:
             }
 
     def _apply_event(self, event: str, fields: dict[str, Any]) -> None:
-        if event == "actuator_ack":
+        if event == "inference_started":
+            self._state["thinking"] = True
+        elif event in ("inference_completed", "inference_failed"):
+            self._state["thinking"] = False
+            if event == "inference_completed" and isinstance(
+                fields.get("inference_ms"), (int, float)
+            ):
+                self._state["inference_ms"] = fields["inference_ms"]
+        elif event == "actuator_ack":
             self._state["connected"] = True
             if isinstance(fields.get("round_trip_ms"), (int, float)):
                 self._state["serial_round_trip_ms"] = fields["round_trip_ms"]
         elif event == "actuator_nack":
             self._state["connected"] = True
-        elif event == "inference_completed":
-            if isinstance(fields.get("inference_ms"), (int, float)):
-                self._state["inference_ms"] = fields["inference_ms"]
         elif event in ("sensor_telemetry_received", "sensor_telemetry_validated"):
             telemetry = fields.get("telemetry")
             if isinstance(telemetry, dict):

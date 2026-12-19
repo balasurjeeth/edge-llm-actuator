@@ -142,6 +142,51 @@ def test_runtime_logs_prompt_validation_and_ack_timings(caplog) -> None:
     }
 
 
+def test_thinking_state_callback_brackets_inference_without_blocking_result() -> None:
+    states = []
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: '{"kind":"servo_set","angle_deg":90}',
+        thinking_state_callback=states.append,
+    )
+    runtime.start()
+    try:
+        result = runtime.submit_prompt("Move to midpoint").result(timeout=1)
+    finally:
+        runtime.close()
+        transport.close()
+
+    assert result == ServoSet(kind="servo_set", angle_deg=90)
+    assert states == [True, False]
+
+
+def test_thinking_state_callback_failure_does_not_skip_inference(caplog) -> None:
+    transport = MockTransport()
+    controller = Controller(transport)
+    controller.arm()
+
+    def broken_callback(_: bool) -> None:
+        raise RuntimeError("indicator unavailable")
+
+    runtime = ActuatorRuntime(
+        controller,
+        lambda _: '{"kind":"servo_set","angle_deg":90}',
+        thinking_state_callback=broken_callback,
+    )
+    runtime.start()
+    try:
+        result = runtime.submit_prompt("Move to midpoint").result(timeout=1)
+    finally:
+        runtime.close()
+        transport.close()
+
+    assert result == ServoSet(kind="servo_set", angle_deg=90)
+    assert "Thinking-state callback failed" in caplog.text
+
+
 def test_runtime_rejects_prompts_when_bounded_queue_is_full() -> None:
     inference_started = threading.Event()
     release_inference = threading.Event()

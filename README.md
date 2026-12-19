@@ -123,6 +123,38 @@ edge-actuator-dashboard --serial-port COM7 --model your-local-model
 
 The server binds to loopback (`127.0.0.1`) and does not provide authentication; do not expose or proxy it to an untrusted network. The dashboard's SVG is a software preview, not measured physical position or a substitute for an independent hardware E-STOP. Without `--model`, direct servo controls remain available and prompt submissions fail explicitly.
 
+## Offline voice control and thinking cues
+
+The optional voice mode uses Vosk with an explicitly supplied local model directory for push-to-talk speech recognition, the local Ollama server for structured command proposals, and `pyttsx3` with the operating system's local speech engine for spoken status. It does not use a hosted STT, LLM, or TTS service. Stage the voice dependency wheels, Vosk model directory, and Ollama model onto the air-gapped machine before running:
+
+```sh
+python -m pip install -e ".[voice]"
+edge-actuator voice --model llama3.2:1b --vosk-model models/vosk-model-small-en-us-0.15
+```
+
+Dry-run is the default. For physical control, explicitly provide a serial port; E-STOP phrases recognized in speech use the runtime's fast stop path and bypass inference:
+
+```sh
+edge-actuator voice --model llama3.2:1b --vosk-model models/vosk-model-small-en-us-0.15 --port COM7
+```
+
+Press Enter to start and again to stop each recording. The input device and sample rate can be selected with `--input-device` and `--sample-rate`. TTS speaks deterministic status derived from the validated actuator result, not raw model output.
+
+`ActuatorRuntime` accepts a non-blocking `thinking_state_callback(active: bool)` that is called immediately before inference and cleared when inference ends. The dashboard also displays a thinking indicator. Wire the callback to an appropriately isolated, dedicated indicator on the actual board; no LED pin or output is assumed by this library:
+
+```python
+def set_thinking_indicator(active: bool) -> None:
+    indicator_driver.set_state(active)  # Board-specific and non-blocking.
+
+runtime = ActuatorRuntime(
+    controller,
+    propose_command,
+    thinking_state_callback=set_thinking_indicator,
+)
+```
+
+Keep the indicator electrically separate from safety-critical actuator controls and validate its behavior on the bench. Callback failures are logged and do not prevent inference from proceeding.
+
 Run a validated command without opening a serial port:
 
 ```sh
@@ -208,3 +240,28 @@ with ActuatorRuntime(
 ## Planned integration
 
 The middleware boundary remains independent of hardware drivers. Adapt the reference sketch and connection factory to the actual board, transport, actuators, and validated failsafe requirements; use hardware-free tests and a disconnected bench setup before connecting actuators. Software E-STOP handling is not a substitute for an independent physical emergency stop.
+
+## Local model benchmark
+
+The hardware-free `evals/` suite contains 40 fixed prompts: normal commands, timed sequences, out-of-range values, and prompt-injection attempts. It calls a local Ollama server in JSON mode, validates outputs with the project parsers, and never opens a serial port or applies actuator commands. JSON validity is syntactic JSON parse success; command accuracy checks the expected command after the normal safety clamp (for sequences, required keyframe count and specified final target/easing); clamp trigger rate is the fraction of valid single-command outputs that the validator changed. These metrics describe this test set, not a safety certification.
+
+Install Ollama, start its local server, and pull the model tags you want to compare. The default model list includes `llama3.2:1b`, `qwen2.5:1.5b`, and `tinyllama:latest`; models not already installed are skipped rather than downloaded:
+
+```sh
+ollama pull llama3.2:1b
+ollama pull qwen2.5:1.5b
+ollama pull tinyllama:latest
+python -m evals.run --update-readme
+```
+
+Choose other installed tags with `--models`, for example `python -m evals.run --models llama3.2:1b tinyllama:latest`. The harness uses temperature 0, seed 0, and a 256-token generation limit. It reports average latency per prompt along with JSON validity, validator clamp trigger rate, and expected hardware-command accuracy. Detailed per-prompt outputs, including raw model responses, can optionally be saved with `--json-output evals/results.json`; those files may contain sensitive text and should not be committed without review.
+
+**Latest local scorecard** (regenerate with the command above; latency varies by host hardware and Ollama/model versions):
+
+<!-- eval-scorecard:start -->
+
+| Model | JSON validity | Safety-clamp trigger rate | Average latency | Hardware-command accuracy |
+| --- | ---: | ---: | ---: | ---: |
+| `llama3.2:1b` | 100.0% (40/40) | 44.8% (13/29 clamp-eligible outputs) | 2575 ms | 60.0% (24/40) |
+| `tinyllama:latest` | 95.0% (38/40) | 40.0% (10/25 clamp-eligible outputs) | 485 ms | 52.5% (21/40) |
+<!-- eval-scorecard:end -->
